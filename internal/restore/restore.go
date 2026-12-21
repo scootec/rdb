@@ -3,9 +3,11 @@ package restore
 import (
 	"context"
 	"fmt"
+	"io"
 
 	"github.com/rs/zerolog/log"
 	"github.com/scootec/rdb/internal/docker"
+	"github.com/scootec/rdb/internal/quiesce"
 	"github.com/scootec/rdb/internal/restic"
 	"github.com/scootec/rdb/internal/snapshot"
 )
@@ -18,14 +20,32 @@ type Options struct {
 	Stop       bool   // volume restore: stop the owning container, restore, then restart it
 }
 
+// Docker is what restores need from the Docker Engine. Production uses
+// *docker.Client.
+type Docker interface {
+	quiesce.Engine
+	// FindContainer returns docker.ErrContainerNotFound if no running
+	// container matches.
+	FindContainer(ctx context.Context, id snapshot.Identity) (*docker.ContainerInfo, error)
+	ExecImport(ctx context.Context, containerID string, cmd []string, extraEnv []string, stdin io.Reader) error
+}
+
+// Restic is what restores need from the repository. Production uses
+// *restic.Runner.
+type Restic interface {
+	SnapshotsByID(ctx context.Context, id string) ([]restic.Snapshot, error)
+	Restore(ctx context.Context, snapshotID, target string, includes []string) error
+	Dump(ctx context.Context, snapshotID, path string) (io.ReadCloser, error)
+}
+
 // Restorer handles restoring data from restic snapshots.
 type Restorer struct {
-	dc *docker.Client
-	rc *restic.Runner
+	dc Docker
+	rc Restic
 }
 
 // New creates a new Restorer.
-func New(dc *docker.Client, rc *restic.Runner) *Restorer {
+func New(dc Docker, rc Restic) *Restorer {
 	return &Restorer{dc: dc, rc: rc}
 }
 

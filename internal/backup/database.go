@@ -14,14 +14,6 @@ import (
 	"github.com/scootec/rdb/internal/snapshot"
 )
 
-// resticBackend is the subset of restic.Runner used by database dumps,
-// extracted so the failure path can be unit-tested with a fake.
-type resticBackend interface {
-	BackupFromStdin(ctx context.Context, filename string, reader io.Reader, tags []string) (snapshotID string, err error)
-	ForgetSnapshot(ctx context.Context, snapshotID string) error
-	TagSnapshot(ctx context.Context, snapshotID string, tags []string) error
-}
-
 // dumpOutcome passes a dump through to restic and remembers how it ended.
 // Restic's own error is not enough: when restic exits non-zero as well, its
 // exit status hides the read error. Locked because a failed restic command
@@ -55,7 +47,7 @@ func (d *dumpOutcome) result() (complete bool, err error) {
 }
 
 // dumpDatabase runs a database dump inside the container and pipes it to restic.
-func dumpDatabase(ctx context.Context, dc *docker.Client, rc resticBackend, ctr docker.ContainerInfo, kind snapshot.Kind) error {
+func (o *Orchestrator) dumpDatabase(ctx context.Context, ctr docker.ContainerInfo, kind snapshot.Kind) error {
 	cmd, extraEnv, err := dbcmd.DumpCmd(ctr.Env, string(kind))
 	if err != nil {
 		return err
@@ -66,16 +58,16 @@ func dumpDatabase(ctx context.Context, dc *docker.Client, rc resticBackend, ctr 
 		Str("db", string(kind)).
 		Msg("starting database dump")
 
-	reader, err := dc.ExecDump(ctx, ctr.ID, cmd, extraEnv)
+	reader, err := o.dc.ExecDump(ctx, ctr.ID, cmd, extraEnv)
 	if err != nil {
 		return fmt.Errorf("exec dump %s on %s: %w", kind, ctr.Name, err)
 	}
 	defer reader.Close()
 
-	return streamDumpToRestic(ctx, reader, rc, ctr, kind)
+	return o.streamDump(ctx, reader, ctr, kind)
 }
 
-// streamDumpToRestic streams a dump into restic. dump must return an error in
+// streamDump streams a dump into restic. dump must return an error in
 // place of io.EOF when the dump command failed or its exit code is unknown,
 // as docker.Client.ExecDump does. Restic cannot tell such an error from the
 // end of its input, so it still commits a snapshot of the truncated dump; on
@@ -85,11 +77,11 @@ func dumpDatabase(ctx context.Context, dc *docker.Client, rc resticBackend, ctr 
 // Restic only finishes after the dump has ended, exit code included, so once
 // it has succeeded there is nothing left to check and a run that is cancelled
 // from then on keeps its dump.
-func streamDumpToRestic(ctx context.Context, dump io.Reader, rc resticBackend, ctr docker.ContainerInfo, kind snapshot.Kind) error {
+func (o *Orchestrator) streamDump(ctx context.Context, dump io.Reader, ctr docker.ContainerInfo, kind snapshot.Kind) error {
 	id := snapshot.New(kind, ctr.Project, ctr.Service, ctr.Name)
 
 	outcome := &dumpOutcome{dump: dump}
-	snapshotID, err := rc.BackupFromStdin(ctx, id.DumpPath(), outcome, id.Tags())
+	snapshotID, err := o.rc.BackupFromStdin(ctx, id.DumpPath(), outcome, id.Tags())
 	complete, dumpErr := outcome.result()
 	if err == nil && complete {
 		log.Info().
@@ -100,7 +92,7 @@ func streamDumpToRestic(ctx context.Context, dump io.Reader, rc resticBackend, c
 	}
 
 	if snapshotID != "" {
-		discardPartialSnapshot(ctx, rc, snapshotID, ctr.Name, kind)
+		o.discardPartialSnapshot(ctx, snapshotID, ctr.Name, kind)
 	} else if dumpErr != nil || err == nil {
 		log.Warn().Str("container", ctr.Name).Str("db", string(kind)).
 			Msg("dump failed but its snapshot could not be identified; a truncated snapshot may remain in the repository")
@@ -128,11 +120,11 @@ const discardCleanupTimeout = 5 * time.Minute
 // excludes it from `rdb snapshots` and restore. Cleanup must still happen
 // when the dump failed because the run was cancelled or timed out, so it
 // runs on a context detached from the run's cancellation.
-func discardPartialSnapshot(ctx context.Context, rc resticBackend, snapshotID, ctrName string, kind snapshot.Kind) {
+func (o *Orchestrator) discardPartialSnapshot(ctx context.Context, snapshotID, ctrName string, kind snapshot.Kind) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), discardCleanupTimeout)
 	defer cancel()
 
-	forgetErr := rc.ForgetSnapshot(ctx, snapshotID)
+	forgetErr := o.rc.ForgetSnapshot(ctx, snapshotID)
 	if forgetErr == nil {
 		log.Info().Str("container", ctrName).Str("db", string(kind)).Str("snapshot", snapshotID).
 			Msg("deleted snapshot of failed dump")
@@ -140,7 +132,7 @@ func discardPartialSnapshot(ctx context.Context, rc resticBackend, snapshotID, c
 	}
 	log.Warn().Err(forgetErr).Str("container", ctrName).Str("db", string(kind)).Str("snapshot", snapshotID).
 		Msg("could not delete snapshot of failed dump, tagging it partial")
-	if err := rc.TagSnapshot(ctx, snapshotID, []string{snapshot.PartialTag}); err != nil {
+	if err := o.rc.TagSnapshot(ctx, snapshotID, []string{snapshot.PartialTag}); err != nil {
 		log.Error().Err(err).Str("container", ctrName).Str("db", string(kind)).Str("snapshot", snapshotID).
 			Msg("could not tag snapshot of failed dump; it may appear as a valid backup")
 	}

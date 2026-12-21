@@ -4,23 +4,45 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 
 	"github.com/rs/zerolog/log"
 	"github.com/scootec/rdb/internal/config"
 	"github.com/scootec/rdb/internal/docker"
-	"github.com/scootec/rdb/internal/restic"
+	"github.com/scootec/rdb/internal/quiesce"
 	"github.com/scootec/rdb/internal/snapshot"
 )
+
+// Docker is what backups need from the Docker Engine. Production uses
+// *docker.Client.
+type Docker interface {
+	quiesce.Engine
+	DiscoverContainers(ctx context.Context) ([]docker.ContainerInfo, error)
+	DiscoverIdleContainers(ctx context.Context) ([]docker.IdleContainer, error)
+	ExecCommand(ctx context.Context, containerID string, cmd []string) error
+	// ExecDump's reader must return an error in place of io.EOF when the
+	// command failed or its exit code is unknown.
+	ExecDump(ctx context.Context, containerID string, cmd []string, extraEnv []string) (io.ReadCloser, error)
+}
+
+// Restic is what backups need from the repository. Production uses
+// *restic.Runner.
+type Restic interface {
+	BackupDir(ctx context.Context, path string, tags []string) error
+	BackupFromStdin(ctx context.Context, filename string, reader io.Reader, tags []string) (snapshotID string, err error)
+	ForgetSnapshot(ctx context.Context, snapshotID string) error
+	TagSnapshot(ctx context.Context, snapshotID string, tags []string) error
+}
 
 // Orchestrator discovers containers and runs backups.
 type Orchestrator struct {
 	cfg *config.Config
-	dc  *docker.Client
-	rc  *restic.Runner
+	dc  Docker
+	rc  Restic
 }
 
 // New creates a new Orchestrator.
-func New(cfg *config.Config, dc *docker.Client, rc *restic.Runner) *Orchestrator {
+func New(cfg *config.Config, dc Docker, rc Restic) *Orchestrator {
 	return &Orchestrator{cfg: cfg, dc: dc, rc: rc}
 }
 
@@ -116,26 +138,49 @@ func (o *Orchestrator) Status(ctx context.Context) error {
 	return nil
 }
 
+// backupContainer backs up a single container, wrapped in its pre/post-backup
+// scripts:
+//
+//   - The pre-backup script runs first; if it fails the backups are skipped,
+//     because backing up a stale application export would masquerade as a
+//     good backup.
+//   - The post-backup script always runs when defined — even when the
+//     pre-backup script or the backups failed — so cleanup of export
+//     artifacts is never skipped. It runs on a context detached from the
+//     run's cancellation (bounded by its own timeout), matching how stopped
+//     containers are restarted after a cancelled volume backup.
+//   - A failing script marks the container's backup as failed.
 func (o *Orchestrator) backupContainer(ctx context.Context, ctr docker.ContainerInfo) error {
 	log.Info().Str("container", ctr.Name).Msg("backing up container")
 
-	return runWithHooks(ctx, o.dc, ctr, func(ctx context.Context) error {
-		return runBackupSteps(ctx, ctr,
-			func(ctx context.Context, kind snapshot.Kind) error {
-				return dumpDatabase(ctx, o.dc, o.rc, ctr, kind)
-			},
-			func(ctx context.Context) error {
-				return backupVolumes(ctx, o.dc, o.rc, ctr, o.cfg.ExcludeBindMounts)
-			})
-	})
+	var errs []error
+	if ctr.PreBackupCmd != "" {
+		if err := o.runScript(ctx, ctr, "pre-backup", ctr.PreBackupCmd, ctr.PreBackupTimeout); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if len(errs) == 0 {
+		if err := o.backupData(ctx, ctr); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if ctr.PostBackupCmd != "" {
+		if err := o.runScript(context.WithoutCancel(ctx), ctr, "post-backup", ctr.PostBackupCmd, ctr.PostBackupTimeout); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	return errors.Join(errs...)
 }
 
-// runBackupSteps runs a container's enabled database dumps, then its volume
+// backupData runs a container's enabled database dumps, then its volume
 // backup, stopping at the first failure. Dumps go first because they need
 // the database up and accepting connections, while the volume backup may
 // stop and restart the container (rdb.volumes.stop-during-backup) — a dump
 // started right after that restart would race the database's startup.
-func runBackupSteps(ctx context.Context, ctr docker.ContainerInfo, dump func(context.Context, snapshot.Kind) error, volumes func(context.Context) error) error {
+func (o *Orchestrator) backupData(ctx context.Context, ctr docker.ContainerInfo) error {
 	dbs := []struct {
 		enabled bool
 		kind    snapshot.Kind
@@ -148,13 +193,13 @@ func runBackupSteps(ctx context.Context, ctr docker.ContainerInfo, dump func(con
 		if !db.enabled {
 			continue
 		}
-		if err := dump(ctx, db.kind); err != nil {
+		if err := o.dumpDatabase(ctx, ctr, db.kind); err != nil {
 			return err
 		}
 	}
 
 	if ctr.VolumesEnabled {
-		return volumes(ctx)
+		return o.backupVolumes(ctx, ctr)
 	}
 	return nil
 }

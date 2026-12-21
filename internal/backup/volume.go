@@ -4,42 +4,34 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/moby/moby/api/types/container"
 	"github.com/rs/zerolog/log"
 	"github.com/scootec/rdb/internal/docker"
-	"github.com/scootec/rdb/internal/restic"
+	"github.com/scootec/rdb/internal/quiesce"
 	"github.com/scootec/rdb/internal/snapshot"
 )
 
 // backupVolumes backs up the volumes mounted to the given container.
 // It accesses volumes via /var/lib/docker/volumes (mounted read-only into the rdb container).
-func backupVolumes(ctx context.Context, dc *docker.Client, rc *restic.Runner, ctr docker.ContainerInfo, excludeBindMounts bool) error {
-	mounts := filterMounts(ctr, excludeBindMounts)
+func (o *Orchestrator) backupVolumes(ctx context.Context, ctr docker.ContainerInfo) error {
+	mounts := filterMounts(ctr, o.cfg.ExcludeBindMounts)
 	if len(mounts) == 0 {
 		log.Info().Str("container", ctr.Name).Msg("no eligible mounts to back up")
 		return nil
 	}
 
-	if ctr.VolumeStopDuringBackup {
-		log.Info().Str("container", ctr.Name).Msg("stopping container before volume backup")
-		if err := dc.StopContainer(ctx, ctr.ID); err != nil {
-			return fmt.Errorf("stopping container %s: %w", ctr.Name, err)
-		}
-		defer func() {
-			// The container must be restarted even when the backup was
-			// cancelled or timed out, so the restart runs on a context
-			// detached from the run's cancellation.
-			restartCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
-			defer cancel()
-			log.Info().Str("container", ctr.Name).Msg("restarting container after volume backup")
-			if startErr := dc.StartContainer(restartCtx, ctr.ID); startErr != nil {
-				log.Error().Err(startErr).Str("container", ctr.Name).Msg("failed to restart container")
-			}
-		}()
+	backup := func(ctx context.Context) error {
+		return o.backupMounts(ctx, ctr, mounts)
 	}
+	if ctr.VolumeStopDuringBackup {
+		return quiesce.WithStopped(ctx, o.dc, []quiesce.Container{{ID: ctr.ID, Name: ctr.Name}}, backup)
+	}
+	return backup(ctx)
+}
 
+func (o *Orchestrator) backupMounts(ctx context.Context, ctr docker.ContainerInfo, mounts []container.MountPoint) error {
+	tags := snapshot.New(snapshot.Volume, ctr.Project, ctr.Service, ctr.Name).Tags()
 	for _, mount := range mounts {
 		hostPath := resolveHostPath(mount)
 		if hostPath == "" {
@@ -47,17 +39,15 @@ func backupVolumes(ctx context.Context, dc *docker.Client, rc *restic.Runner, ct
 			continue
 		}
 
-		tags := snapshot.New(snapshot.Volume, ctr.Project, ctr.Service, ctr.Name).Tags()
 		log.Info().
 			Str("container", ctr.Name).
 			Str("path", hostPath).
 			Msg("backing up volume")
 
-		if err := rc.BackupDir(ctx, hostPath, tags); err != nil {
+		if err := o.rc.BackupDir(ctx, hostPath, tags); err != nil {
 			return fmt.Errorf("backup volume %s on %s: %w", mount.Destination, ctr.Name, err)
 		}
 	}
-
 	return nil
 }
 

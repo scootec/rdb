@@ -183,14 +183,41 @@ func (c *Client) parseContainer(ctx context.Context, id string, labels map[strin
 	return info, nil
 }
 
-// StopContainer stops the given container.
+// StopTimeout is how long a container gets to exit after the stop signal
+// before Docker kills it.
+const StopTimeout = 30 * time.Second
+
+// RunState is what matters about a container when stopping and restarting it.
+type RunState struct {
+	// Running is also true for a paused or restarting container, as it is in
+	// Docker: starting it is a no-op and it has to be stopped to be at rest.
+	Running bool
+	// AutoRemove is set for a container that Docker deletes once it stops.
+	AutoRemove bool
+}
+
+// RunState looks up whether the given container is running.
+func (c *Client) RunState(ctx context.Context, containerID string) (RunState, error) {
+	res, err := c.cli.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
+	if err != nil {
+		return RunState{}, err
+	}
+	return RunState{
+		Running:    res.Container.State != nil && res.Container.State.Running,
+		AutoRemove: res.Container.HostConfig != nil && res.Container.HostConfig.AutoRemove,
+	}, nil
+}
+
+// StopContainer stops the given container. Docker completes the stop even if
+// ctx is cancelled before it has.
 func (c *Client) StopContainer(ctx context.Context, containerID string) error {
-	timeout := 30
+	timeout := int(StopTimeout.Seconds())
 	_, err := c.cli.ContainerStop(ctx, containerID, client.ContainerStopOptions{Timeout: &timeout})
 	return err
 }
 
-// StartContainer starts the given container.
+// StartContainer starts the given container. It does nothing if the container
+// is running, which includes one that is still being stopped.
 func (c *Client) StartContainer(ctx context.Context, containerID string) error {
 	_, err := c.cli.ContainerStart(ctx, containerID, client.ContainerStartOptions{})
 	return err
