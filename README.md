@@ -9,6 +9,7 @@ Automated [restic](https://restic.net) backups for Docker Compose environments. 
 services:
   rdb:
     image: ghcr.io/scootec/rdb:latest
+    stop_grace_period: 8m # lets a running backup finish, see "Scheduler lifecycle"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - /var/lib/docker/volumes:/var/lib/docker/volumes:ro
@@ -119,6 +120,7 @@ Notes on how retention is applied:
 - `forget` only considers snapshots tagged `rdb`, so foreign snapshots in a shared repository are never touched.
 - Snapshots are grouped with `--group-by paths,tags` instead of restic's default `(hostname, paths)`. The container's hostname changes on every recreation, which would fragment retention groups and keep old groups' snapshots forever.
 - Backups record a stable hostname (`RDB_RESTIC_HOSTNAME`, default `rdb`) so restic's parent-snapshot selection keeps volume backups incremental across container recreations.
+- If some files of a volume cannot be read, the backup fails, and the snapshot of the remaining files is tagged `incomplete`. Retention treats these snapshots as a separate group, so they never push out complete ones. `rdb snapshots` shows them in the `State` column, and the error and the log name the files.
 
 `rdb maintenance` runs forget + prune + check once, immediately, regardless of these schedules.
 
@@ -127,6 +129,8 @@ Retention also runs when some containers failed to back up, so one stopped conta
 ### Stale locks
 
 A restic process that is killed leaves a lock in the repository. Before each backup, maintenance run and restore, rdb runs `restic unlock`, which removes only locks restic considers stale: older than 30 minutes, or left by a dead process on the same hostname. Recreating the container changes its hostname, so a lock left by the old container can block retention and maintenance for up to 30 minutes. If you are certain nothing else is using the repository, `docker exec rdb restic unlock --remove-all` clears it immediately. Commands that find the repository locked wait up to 2 minutes before failing.
+
+If several machines or containers use the same repository, each needs its own container hostname: do not set the same `hostname:` for them, and do not run rdb with `network_mode: host`. Restic takes a lock from its own hostname as stale when it cannot see the process that holds it, so rdb could remove a lock that is still in use. `RDB_RESTIC_HOSTNAME` has no influence on locks.
 
 ## Time zone
 
@@ -149,8 +153,8 @@ Avoid scheduling jobs inside the daylight-saving transition window (typically 01
 Three guards keep the scheduler predictable under long or hung runs:
 
 - **No overlap.** A run that outlasts its schedule interval (large volume, slow remote, restic waiting on a lock) never overlaps the next tick — the tick is skipped and logged instead. This applies both to a job overlapping itself and to backup vs. maintenance.
-- **Run timeout.** Each scheduled backup run is bounded by `RDB_BACKUP_TIMEOUT` (default `2h`), and each maintenance run by `RDB_MAINTENANCE_TIMEOUT` (default `12h`). When it expires the run's context is cancelled: hung database dumps are unblocked by closing the Docker connection, restic receives SIGINT (so it releases its repository locks) and is killed if it ignores it. A snapshot committed from a dump that was cut off mid-stream is deleted, or tagged `partial` if deletion fails, exactly as for any other failed dump. Without a timeout, a dump hung on a locked table plus overlap protection would silently stop all future backups.
-- **Graceful shutdown.** On SIGTERM/SIGINT (e.g. `docker compose down` or an image upgrade) the scheduler stops firing new ticks and waits up to `RDB_SHUTDOWN_TIMEOUT` (default `5m`) for an in-flight run to finish, so restic is not killed mid-backup. If the run is still going after the grace period — or a second signal arrives — it is aborted as above and rdb exits. An aborted run gets up to 2½ minutes to clean up, which includes starting a container again that was stopped for its volume backup. Give the container a `stop_grace_period` that covers both, about 3 minutes more than `RDB_SHUTDOWN_TIMEOUT`, otherwise Docker sends SIGKILL first and can leave that container down. Docker only waits this long when a run is in progress:
+- **Run timeout.** Each scheduled backup run is bounded by `RDB_BACKUP_TIMEOUT` (default `2h`), and each maintenance run by `RDB_MAINTENANCE_TIMEOUT` (default `12h`). When it expires the run's context is cancelled: hung database dumps are unblocked by closing the Docker connection, restic receives SIGINT (so it releases its repository locks) and is killed if it ignores it. When a dump fails or is cut off, restic is stopped before it commits a snapshot. If a snapshot was committed all the same, it is deleted, or tagged `partial` if deletion fails. Without a timeout, a dump hung on a locked table plus overlap protection would silently stop all future backups.
+- **Graceful shutdown.** On SIGTERM/SIGINT (e.g. `docker compose down` or an image upgrade) the scheduler stops firing new ticks and waits up to `RDB_SHUTDOWN_TIMEOUT` (default `5m`) for an in-flight run to finish, so restic is not killed mid-backup. If the run is still going after the grace period — or a second signal arrives — it is aborted as above and rdb exits. An aborted run gets up to 2½ minutes to clean up, which includes starting a container again that was stopped for its volume backup, and running its post-backup script. A script that takes longer than that is cut off. Give the container a `stop_grace_period` that covers both, about 3 minutes more than `RDB_SHUTDOWN_TIMEOUT`, otherwise Docker sends SIGKILL first and can leave that container down. Docker only waits this long when a run is in progress:
 
 ```yaml
 services:
@@ -307,9 +311,10 @@ Volume restore writes files back to their original absolute paths inside the rdb
 Use `rdb snapshots` to list all snapshots with their IDs, types, and metadata:
 
 ```
-ID        Time              Type       Project    Service    Path
-abc123    2026-03-28 02:00  postgres   myapp      db         /databases/myapp/db/postgres/all_databases.sql
-def456    2026-03-28 02:00  volume     myapp      app        /var/lib/docker/volumes/myapp_app-data/_data
+ID      Time              Type      Project  Service  Path                                            State
+abc123  2026-03-28 02:00  postgres  myapp    db       /databases/myapp/db/postgres/all_databases.sql
+def456  2026-03-28 02:00  volume    myapp    app      /var/lib/docker/volumes/myapp_app-data/_data
+0a1b2c  2026-03-28 02:00  volume    myapp    files    /var/lib/docker/volumes/myapp_files/_data       incomplete
 ```
 
 ### Recommended restore order
@@ -369,7 +374,9 @@ If no running container uses the volume (the normal disaster-recovery case), the
 - A paused container is running, not paused, afterwards.
 - Containers started with `--rm` are refused, because Docker deletes them when they stop.
 
-Read-only mounts do not count, nor do mounts of the whole host or of all Docker volumes, as used by management tools. rdb never counts itself. `--force` also proceeds when Docker cannot be asked which containers are running.
+Read-only mounts do not count, nor do mounts of the whole host or of all Docker volumes, as used by management tools. A volume backed by a host directory (`driver_opts` with `o: bind`) and a bind mount of that directory count as the same files. rdb does not count itself; if it shares a network with another container (`network_mode: service:...`) and cannot tell which of the two it is, `--stop` refuses to stop either. `--force` also proceeds when Docker cannot be asked which containers are running.
+
+An `incomplete` snapshot can be restored, with a warning. Files that are not in it are left in place instead of being deleted, because they may only be missing from the snapshot.
 
 ### Dump to file
 

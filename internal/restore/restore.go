@@ -27,6 +27,9 @@ type Docker interface {
 	// ActiveContainers lists every container that is running, paused or
 	// restarting, most recently created first.
 	ActiveContainers(ctx context.Context) ([]docker.ActiveContainer, error)
+	// VolumeDevice returns the host directory that backs a volume, or "" if
+	// the volume has none or does not exist.
+	VolumeDevice(ctx context.Context, name string) (string, error)
 	// FindContainer returns docker.ErrContainerNotFound if no running
 	// container matches.
 	FindContainer(ctx context.Context, id snapshot.Identity) (*docker.ContainerInfo, error)
@@ -37,7 +40,7 @@ type Docker interface {
 // *restic.Runner.
 type Restic interface {
 	SnapshotsByID(ctx context.Context, id string) ([]restic.Snapshot, error)
-	Restore(ctx context.Context, snapshotID, target string, includes []string) error
+	Restore(ctx context.Context, snapshotID, target string, includes []string, exact bool) error
 	Dump(ctx context.Context, snapshotID, path string) (io.ReadCloser, error)
 }
 
@@ -80,7 +83,7 @@ func (r *Restorer) Restore(ctx context.Context, opts Options) error {
 		log.Info().
 			Str("snapshot", snap.ShortID).
 			Msg("restoring volume snapshot")
-		return r.restoreVolume(ctx, snap, opts)
+		return r.restoreVolume(ctx, snap, id, opts)
 	}
 
 	return fmt.Errorf("snapshot %s has no recognized rdb type tags", snap.ShortID)

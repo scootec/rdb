@@ -3,7 +3,6 @@ package backup
 import (
 	"context"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -12,6 +11,7 @@ import (
 
 	"github.com/scootec/rdb/internal/docker"
 	"github.com/scootec/rdb/internal/restic"
+	"github.com/scootec/rdb/internal/restic/restictest"
 )
 
 func testContainer(kind string) docker.ContainerInfo {
@@ -48,9 +48,9 @@ func TestDumpThatCannotStart(t *testing.T) {
 
 var errDump = errors.New("exec command exited with code 2: mysqldump: Got error: 1146")
 
-// TestDumpFailures covers issue #1: a dump that emits bytes and
-// then fails has already committed a restic snapshot; that snapshot must be
-// deleted, or tagged partial, and the failure reported.
+// TestDumpFailures covers issue #1: if a failed dump did leave a restic
+// snapshot, that snapshot must be deleted, or tagged partial, and the failure
+// reported.
 func TestDumpFailures(t *testing.T) {
 	locked := errors.New("repo locked")
 	tests := []struct {
@@ -85,9 +85,8 @@ func TestDumpFailures(t *testing.T) {
 			wantTagged: true,
 		},
 		{
-			// Restic's summary could not be parsed: there is nothing to
-			// delete, but the dump failure must still be reported.
-			name:    "dump fails and snapshot ID is unknown",
+			// The usual case: restic was stopped before it committed.
+			name:    "dump fails and there is no snapshot",
 			rc:      fakeRestic{},
 			dumpErr: errDump,
 			want:    []string{"exited with code 2"},
@@ -147,43 +146,68 @@ func TestDumpKeptAfterLateCancellation(t *testing.T) {
 	}
 }
 
-// TestDumpWithRealRunner runs restic.Runner with a script in place
-// of restic, to check what really happens when restic's stdin fails.
+func TestMain(m *testing.M) { restictest.Main(m) }
+
+// dyingDump fails with errDump once restic is reading it.
+type dyingDump struct{ bin restictest.Binary }
+
+func (d dyingDump) Read([]byte) (int, error) {
+	d.bin.WaitReading()
+	return 0, errDump
+}
+
+// TestDumpWithRealRunner runs restic.Runner with a stand-in for the restic
+// binary, to check that the two agree on what happens to a dump's snapshot.
 func TestDumpWithRealRunner(t *testing.T) {
-	const summary = `echo '{"message_type":"summary","snapshot_id":"abc123"}'`
 	tests := []struct {
 		name       string
-		backup     string // shell run for "restic backup"
-		dump       io.Reader
+		mode       restictest.Mode
+		dumpErr    bool
 		want       []string // empty for success
 		wantForgot bool
 	}{
-		{"success", "cat >/dev/null; " + summary, dumpOf("data", nil), nil, false},
-		{"dump fails, restic commits", "cat >/dev/null; " + summary, dumpOf("data", errDump), []string{"exited with code 2", "1146"}, true},
-		{"dump fails, restic commits and exits 3", "cat >/dev/null; " + summary + "; exit 3", dumpOf("data", errDump), []string{"exited with code 2", "1146", "exit status 3"}, true},
-		{"restic exits 0 without reading the dump", summary, endlessDump{}, []string{"before the end of the dump"}, true},
+		{"success", restictest.Stops, false, nil, false},
+		{"dump fails and restic is stopped", restictest.Stops, true, []string{"exited with code 2", "1146"}, false},
+		{"dump fails and restic commits all the same", restictest.Commits, true, []string{"exited with code 2", "1146"}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			dir := t.TempDir()
-			calls := filepath.Join(dir, "calls")
-			script := "#!/bin/sh\necho \"$1 $2\" >>'" + calls + "'\n[ \"$1\" = backup ] || exit 0\n" + tt.backup + "\n"
-			if err := os.WriteFile(filepath.Join(dir, "restic"), []byte(script), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-
+			bin := restictest.Install(t, tt.mode)
 			dc, _ := newHost(testContainer("mysql"))
-			dc.dump = tt.dump
-			checkError(t, run(context.Background(), dc, restic.New("")), tt.want...)
-			log, readErr := os.ReadFile(calls)
-			if readErr != nil {
-				t.Fatal(readErr)
+			if tt.dumpErr {
+				dc.dump = dyingDump{bin}
 			}
-			if got := strings.Contains(string(log), "forget abc123"); got != tt.wantForgot {
-				t.Errorf("restic calls = %q, want snapshot forgotten: %t", log, tt.wantForgot)
+			checkError(t, run(context.Background(), dc, restic.New("")), tt.want...)
+			calls := bin.Calls(t)
+			if got := strings.Contains(calls, "forget "+restictest.SnapshotID); got != tt.wantForgot {
+				t.Errorf("restic calls = %q, want snapshot forgotten: %t", calls, tt.wantForgot)
 			}
 		})
+	}
+}
+
+// Restic exiting 0 without having read the dump must not count as a backup.
+func TestDumpNotReadToTheEnd(t *testing.T) {
+	dir := t.TempDir()
+	calls := filepath.Join(dir, "calls")
+	script := "#!/bin/sh\necho \"$1 $2\" >>'" + calls + `'
+[ "$1" = backup ] && echo '{"message_type":"summary","snapshot_id":"abc123"}'
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(dir, "restic"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	dc, _ := newHost(testContainer("mysql"))
+	dc.dump = endlessDump{}
+	checkError(t, run(context.Background(), dc, restic.New("")), "before the end of the dump")
+	log, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(log), "forget abc123") {
+		t.Errorf("restic calls = %q, want the snapshot forgotten", log)
 	}
 }
 

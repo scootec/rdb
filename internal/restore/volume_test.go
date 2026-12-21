@@ -188,3 +188,73 @@ func TestRestoreFindsUsersOfPaths(t *testing.T) {
 		})
 	}
 }
+
+// Files missing from an incomplete snapshot may still exist, so nothing is
+// deleted.
+func TestRestoreIncompleteVolumeKeepsOtherFiles(t *testing.T) {
+	dc, rc := newHost(nil, snap([]string{dataPath}, "rdb", "volume", "project:app", "service:web", "incomplete"))
+	checkError(t, restoreWith(dc, rc, Options{}))
+	checkEvents(t, dc, "merge abcd1234full to /: "+dataPath)
+}
+
+func TestRestoreFindsUsersThroughVolumeDevices(t *testing.T) {
+	devices := map[string]string{"app_data": "/srv/data", "alias": "/srv/data/", "nested": "/srv/data/uploads", "elsewhere": "/srv/database"}
+	tests := []struct {
+		name  string
+		path  string
+		mount container.MountPoint
+		want  bool
+	}{
+		{"device bind mounted", dataPath, bind("/srv/data"), true},
+		{"device bind mounted read-only", dataPath, readOnly(bind("/srv/data")), false},
+		{"directory in the device", dataPath, bind("/srv/data/uploads"), true},
+		{"parent of the device", dataPath, bind("/srv"), true},
+		{"host root", dataPath, bind("/"), false},
+		{"other volume with the same device", dataPath, namedVolume("alias"), true},
+		{"other volume with the same device, read-only", dataPath, readOnly(namedVolume("alias")), false},
+		{"volume with an unrelated device", dataPath, namedVolume("elsewhere"), false},
+		{"volume without a device", dataPath, namedVolume("plain"), false},
+		{"bind mount restored over a volume's device", "/srv/data", namedVolume("app_data"), true},
+		{"bind mount containing a volume's device", "/srv/data", namedVolume("nested"), true},
+		{"bind mount beside a volume's device", "/srv/data", namedVolume("elsewhere"), false},
+		{"directory of a volume", dataPath + "/uploads", bind("/srv/data/uploads"), true},
+		{"other directory of a volume", dataPath + "/uploads", bind("/srv/data/other"), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dc, rc := newHost(nil, volumeSnap(tt.path))
+			dc.devices = devices
+			dc.active = []docker.ActiveContainer{active("web", tt.mount)}
+			if err := restoreWith(dc, rc, Options{}); (err != nil) != tt.want {
+				t.Errorf("Restore() error = %v, want refused: %t", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestRestoreVolumeWhenDeviceLookupFails(t *testing.T) {
+	for _, path := range []string{dataPath, "/srv/data"} { // looked up for the snapshot, and for a container
+		dc, rc := newHost(nil, volumeSnap(path))
+		dc.active = []docker.ActiveContainer{active("web", namedVolume("other"))}
+		dc.deviceErr = errors.New("inspecting volume: timeout")
+		checkError(t, restoreWith(dc, rc, Options{}), "timeout", "--force")
+		checkError(t, restoreWith(dc, rc, Options{Stop: true}), "timeout", "--force")
+		checkEvents(t, dc)
+		checkError(t, restoreWith(dc, rc, Options{Force: true}))
+	}
+}
+
+// Stopping a container that may be rdb's own could end the restore halfway.
+func TestRestoreNeverStopsPossibleSelf(t *testing.T) {
+	for _, opts := range []Options{{Stop: true}, {Stop: true, Force: true}} {
+		dc, rc := sharedVolume(running(), running())
+		dc.active[2].MaybeSelf = true
+		checkError(t, restoreWith(dc, rc, opts), "would stop app-worker-1,", "may be the container rdb itself runs in", "nothing was stopped", "--force")
+		checkEvents(t, dc)
+	}
+
+	// It does not matter for a container that would not be stopped.
+	dc, rc := sharedVolume(running(), running())
+	dc.active[3].MaybeSelf = true
+	checkError(t, restoreWith(dc, rc, Options{Stop: true}))
+}

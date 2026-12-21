@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -59,8 +60,8 @@ func New(hostname string) *Runner {
 var resticBinary = "restic"
 
 // interruptWaitDelay is how long a cancelled restic process gets to exit
-// after SIGINT before it is killed.
-const interruptWaitDelay = 10 * time.Second
+// after SIGINT before it is killed; a variable so tests can shrink it.
+var interruptWaitDelay = 10 * time.Second
 
 // newCmd builds a restic command bound to ctx. On cancellation the process
 // receives SIGINT — restic then removes its repository locks and exits — and
@@ -195,30 +196,19 @@ func (r *Runner) probe(ctx context.Context, args ...string) (int, string, error)
 	return 0, "", fmt.Errorf("restic %v: %w", args, err)
 }
 
-// BackupDir runs "restic backup <path>" and tags the snapshot with the given tags.
-func (r *Runner) BackupDir(ctx context.Context, path string, tags []string) error {
-	return r.run(ctx, nil, waitForLock(backupDirArgs(path, r.hostname, tags)...)...)
-}
-
-func backupDirArgs(path, host string, tags []string) []string {
-	args := []string{"backup", path}
-	if host != "" {
-		args = append(args, "--host", host)
-	}
-	for _, t := range tags {
-		args = append(args, "--tag", t)
-	}
-	return args
-}
-
 // BackupFromStdin streams data from reader into restic using --stdin and
 // returns the ID of the created snapshot, parsed from restic's --json
 // summary message. The ID is returned even when restic itself fails, if a
 // snapshot was committed before the failure, so callers can clean it up. An
 // empty ID with a nil error means the backup succeeded but the summary could
 // not be parsed.
+//
+// If reader fails, restic is stopped before it can take the end of its input
+// for the end of the data and commit a truncated snapshot, and the reader's
+// error is returned. If restic fails first, a Read may still be pending when
+// this returns; closing the source releases it.
 func (r *Runner) BackupFromStdin(ctx context.Context, filename string, reader io.Reader, tags []string) (string, error) {
-	out, err := r.runCapture(ctx, reader, waitForLock(backupStdinArgs(filename, r.hostname, tags)...)...)
+	out, err := r.runStdin(ctx, reader, waitForLock(backupStdinArgs(filename, r.hostname, tags)...)...)
 	snapshotID := parseBackupSummary(out)
 	if err != nil {
 		return snapshotID, err
@@ -229,6 +219,140 @@ func (r *Runner) BackupFromStdin(ctx context.Context, filename string, reader io
 		log.Debug().Str("snapshot", snapshotID).Msg("created snapshot")
 	}
 	return snapshotID, nil
+}
+
+// interruptNotice is what restic prints to stderr when it handles SIGINT. It
+// then cancels everything it is doing, including a snapshot not yet written.
+const interruptNotice = "received, cleaning up"
+
+// interruptSettle covers the moment between restic's notice and the
+// cancellation that directly follows it.
+const interruptSettle = 100 * time.Millisecond
+
+// readerSettleWait is how long runStdin waits, once a cancelled restic is
+// gone, for the reader to report why it ended.
+const readerSettleWait = time.Second
+
+// runStdin executes restic with reader as its stdin and returns its stdout,
+// also when it fails.
+//
+// Restic commits a snapshot when its stdin ends, whatever the reason, so stdin
+// is closed only at the clean end of reader. Any other end interrupts restic
+// with stdin still open. Restic does not exit while it is blocked reading
+// stdin, though, and killing it would leave its lock behind. Its stdin is
+// therefore closed as soon as it says that it handled the interrupt: from then
+// on it cannot commit. If it never does, it is killed after
+// interruptWaitDelay, and only then is stdin closed. Cancelling ctx takes the
+// same path.
+//
+// This does not use cmd.Stdin, which os/exec closes on a read error, and which
+// makes Wait block on a Read that is still pending when restic has exited.
+func (r *Runner) runStdin(ctx context.Context, reader io.Reader, args ...string) ([]byte, error) {
+	log.Debug().Strs("args", args).Msg("running restic")
+
+	cmdCtx, interrupt := context.WithCancel(ctx)
+	defer interrupt()
+	cmd := newCmd(cmdCtx, args...)
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("restic stdin pipe: %w", err)
+	}
+	cmd.Stderr = &noticeWriter{w: os.Stderr, notice: interruptNotice, seen: func() {
+		time.AfterFunc(interruptSettle, func() { stdin.Close() })
+	}}
+
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("restic %v: %w", args, err)
+	}
+
+	readErr := make(chan error, 1)
+	go func() {
+		src := &errRecorder{r: reader}
+		_, copyErr := io.Copy(stdin, src)
+		readErr <- src.err
+		switch {
+		case copyErr == nil:
+			stdin.Close()
+		case src.err == nil && errors.Is(copyErr, syscall.EPIPE):
+			// Restic has gone or stopped reading; its exit status says why.
+		default:
+			interrupt()
+		}
+	}()
+
+	waitErr := cmd.Wait() // closes stdin once restic has exited
+	var exitErr *exec.ExitError
+	if errors.As(waitErr, &exitErr) {
+		if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() && ws.Signal() == syscall.SIGKILL {
+			log.Warn().Msg("restic was killed; it may have left a lock in the repository")
+		}
+	}
+
+	// A read error is recorded before restic is interrupted for it, so it is
+	// there by now. Only when ctx was cancelled can the reader still be about
+	// to fail for the same reason.
+	var inputErr error
+	select {
+	case inputErr = <-readErr:
+	default:
+		if ctx.Err() != nil {
+			select {
+			case inputErr = <-readErr:
+			case <-time.After(readerSettleWait):
+			}
+		}
+	}
+
+	switch {
+	case inputErr != nil:
+		log.Debug().AnErr("restic", waitErr).Msg("restic stopped because its input failed")
+		return stdout.Bytes(), fmt.Errorf("restic %v: reading its input: %w", args, inputErr)
+	case waitErr != nil && ctx.Err() != nil && !errors.Is(waitErr, ctx.Err()):
+		return stdout.Bytes(), fmt.Errorf("restic %v: %w (%w)", args, ctx.Err(), waitErr)
+	case waitErr != nil:
+		return stdout.Bytes(), fmt.Errorf("restic %v: %w", args, waitErr)
+	}
+	return stdout.Bytes(), nil
+}
+
+// errRecorder remembers the error, other than io.EOF, that ended r.
+type errRecorder struct {
+	r   io.Reader
+	err error
+}
+
+func (e *errRecorder) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err != nil && err != io.EOF {
+		e.err = err
+	}
+	return n, err
+}
+
+// noticeWriter passes output through to w and calls seen once, when notice
+// first appears in it.
+type noticeWriter struct {
+	w      io.Writer
+	notice string
+	seen   func()
+
+	tail []byte // end of the output so far, in case notice is split
+	done bool
+}
+
+func (n *noticeWriter) Write(p []byte) (int, error) {
+	if !n.done {
+		n.tail = append(n.tail, p...)
+		if bytes.Contains(n.tail, []byte(n.notice)) {
+			n.done, n.tail = true, nil
+			n.seen()
+		} else if extra := len(n.tail) - len(n.notice); extra > 0 {
+			n.tail = append([]byte(nil), n.tail[extra:]...)
+		}
+	}
+	return n.w.Write(p)
 }
 
 func backupStdinArgs(filename, host string, tags []string) []string {
@@ -382,19 +506,19 @@ func excludePartial(snaps []Snapshot) []Snapshot {
 
 // Restore runs "restic restore <snapshotID> --target <target> --verify",
 // optionally scoped to the given include paths so only those subtrees are
-// written. A scoped restore also passes --delete, so files under the included
-// paths that are not in the snapshot are removed and each path ends up
-// exactly as backed up rather than merged with newer files.
-func (r *Runner) Restore(ctx context.Context, snapshotID, target string, includes []string) error {
-	return r.run(ctx, nil, waitForLock(restoreArgs(snapshotID, target, includes)...)...)
+// written. With exact set, a scoped restore also passes --delete, so files
+// under the included paths that are not in the snapshot are removed and each
+// path ends up exactly as backed up rather than merged with newer files.
+func (r *Runner) Restore(ctx context.Context, snapshotID, target string, includes []string, exact bool) error {
+	return r.run(ctx, nil, waitForLock(restoreArgs(snapshotID, target, includes, exact)...)...)
 }
 
-func restoreArgs(snapshotID, target string, includes []string) []string {
+func restoreArgs(snapshotID, target string, includes []string, exact bool) []string {
 	args := []string{"restore", snapshotID, "--target", target, "--verify"}
 	// --delete is limited to the paths matched by --include. Never pass it
 	// unscoped: with --target / it would delete everything not in the
 	// snapshot.
-	if len(includes) > 0 {
+	if exact && len(includes) > 0 {
 		args = append(args, "--delete")
 	}
 	for _, inc := range includes {

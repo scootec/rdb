@@ -15,9 +15,9 @@ import (
 )
 
 // dumpOutcome passes a dump through to restic and remembers how it ended.
-// Restic's own error is not enough: when restic exits non-zero as well, its
-// exit status hides the read error. Locked because a failed restic command
-// can return while its stdin copy is still blocked in Read.
+// Restic's own error is not enough: when restic fails by itself, its exit
+// status hides a read error. Locked because a failed restic command can return
+// while its stdin copy is still blocked in Read.
 type dumpOutcome struct {
 	dump io.Reader
 
@@ -69,10 +69,10 @@ func (o *Orchestrator) dumpDatabase(ctx context.Context, ctr docker.ContainerInf
 
 // streamDump streams a dump into restic. dump must return an error in
 // place of io.EOF when the dump command failed or its exit code is unknown,
-// as docker.Client.ExecDump does. Restic cannot tell such an error from the
-// end of its input, so it still commits a snapshot of the truncated dump; on
-// failure the snapshot is deleted — or, if deletion fails, tagged partial —
-// so it can never masquerade as a good backup.
+// as docker.Client.ExecDump does. BackupFromStdin then stops restic before it
+// commits the truncated dump. Should restic report a snapshot all the same, it
+// is deleted — or, if deletion fails, tagged partial — so it can never
+// masquerade as a good backup.
 //
 // Restic only finishes after the dump has ended, exit code included, so once
 // it has succeeded there is nothing left to check and a run that is cancelled
@@ -93,7 +93,9 @@ func (o *Orchestrator) streamDump(ctx context.Context, dump io.Reader, ctr docke
 
 	if snapshotID != "" {
 		o.discardPartialSnapshot(ctx, snapshotID, ctr.Name, kind)
-	} else if dumpErr != nil || err == nil {
+	} else if err == nil {
+		// Restic claims success, so there is a snapshot. After an error
+		// without an ID there is none: restic was stopped before committing.
 		log.Warn().Str("container", ctr.Name).Str("db", string(kind)).
 			Msg("dump failed but its snapshot could not be identified; a truncated snapshot may remain in the repository")
 	}

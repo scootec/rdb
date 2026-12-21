@@ -95,11 +95,17 @@ func TestRunBacksUpSelectedMounts(t *testing.T) {
 
 // Stopping its own container would end the run.
 func TestRunNeverStopsItself(t *testing.T) {
-	self := stoppedForBackup
+	self, maybe := stoppedForBackup, stoppedForBackup
 	self.Self = true
-	dc, rc := newHost(self)
-	checkError(t, run(context.Background(), dc, rc), "cannot stop its own container")
-	checkEvents(t, dc, "backup "+dataPath)
+	maybe.MaybeSelf = true
+	for want, ctr := range map[string]docker.ContainerInfo{
+		"cannot stop its own container":    self,
+		"may be the container rdb runs in": maybe,
+	} {
+		dc, rc := newHost(ctr)
+		checkError(t, run(context.Background(), dc, rc), want)
+		checkEvents(t, dc, "backup "+dataPath)
+	}
 }
 
 // A container is not taken down when there is nothing to back up.

@@ -46,39 +46,57 @@ func parseOwnContainerID(mountinfo, hostname string) string {
 	return ""
 }
 
-// isSelf reports whether the container with the given ID, one of all, is the
-// one this process runs in.
+// self is which of a list of containers this process runs in.
+type self struct {
+	id string // empty if it is none of them, or unclear
+	// candidates are the containers it may be when that is unclear.
+	candidates map[string]bool
+}
+
+// findSelf works out which of all containers this process runs in.
 //
 // A container that shares another's network (network_mode: "service:vpn")
 // also gets that container's files and host name, so selfID then names the
-// other one. The two are told apart by the Docker socket, which rdb needs. If
-// that does not single one out, neither counts as this one: leaving a real
-// user of a volume out of the restore check would be worse than including rdb.
-func (c *Client) isSelf(id string, all []container.Summary) bool {
+// other one. If rdb talks to Docker through its socket, the one that mounts
+// the socket is rdb. Otherwise, or if that does not single one out, it stays
+// unclear: such a container must not be stopped, as it may be this one, and
+// not be ignored either, as it may be another one.
+func (c *Client) findSelf(all []container.Summary) self {
 	if c.selfID == "" {
-		return false
+		return self{}
 	}
-	var candidates []container.Summary
+	candidates := map[string]bool{}
+	var id string
+	var withSocket []string
 	shared := false
 	for _, ctr := range all {
 		owner, joined := strings.CutPrefix(ctr.HostConfig.NetworkMode, "container:")
-		if strings.HasPrefix(ctr.ID, c.selfID) || (joined && strings.HasPrefix(owner, c.selfID)) {
-			candidates = append(candidates, ctr)
-			shared = shared || joined
+		named := strings.HasPrefix(ctr.ID, c.selfID) || (joined && strings.HasPrefix(owner, c.selfID))
+		if !named {
+			continue
+		}
+		id = ctr.ID
+		candidates[ctr.ID] = true
+		shared = shared || joined
+		if mountsSocket(ctr) {
+			withSocket = append(withSocket, ctr.ID)
 		}
 	}
-	if !shared {
-		return len(candidates) == 1 && candidates[0].ID == id
+	switch {
+	case !shared && len(candidates) <= 1:
+		return self{id: id}
+	case c.viaSocket && len(withSocket) == 1:
+		return self{id: withSocket[0]}
+	default:
+		return self{candidates: candidates}
 	}
+}
 
-	var withSocket []string
-	for _, ctr := range candidates {
-		for _, m := range ctr.Mounts {
-			if strings.HasSuffix(m.Destination, "/docker.sock") {
-				withSocket = append(withSocket, ctr.ID)
-				break
-			}
+func mountsSocket(ctr container.Summary) bool {
+	for _, m := range ctr.Mounts {
+		if strings.HasSuffix(m.Destination, "/docker.sock") {
+			return true
 		}
 	}
-	return len(withSocket) == 1 && withSocket[0] == id
+	return false
 }

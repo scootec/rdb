@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/scootec/rdb/internal/restic/restictest"
 )
 
 func TestParseBackupSummary(t *testing.T) {
@@ -225,10 +227,18 @@ func TestRestoreArgs(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := restoreArgs(tt.snapshotID, tt.target, tt.includes); !reflect.DeepEqual(got, tt.want) {
+			if got := restoreArgs(tt.snapshotID, tt.target, tt.includes, true); !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("restoreArgs(%q, %q, %v) = %v, want %v", tt.snapshotID, tt.target, tt.includes, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestRestoreArgsKeepingOtherFiles(t *testing.T) {
+	got := restoreArgs("abc123", "/", []string{"/data"}, false)
+	want := []string{"restore", "abc123", "--target", "/", "--verify", "--include", "/data"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("restoreArgs() = %v, want %v", got, want)
 	}
 }
 
@@ -539,7 +549,7 @@ func TestLockingCommandsWaitForLock(t *testing.T) {
 		"check":           func() error { return r.Check(ctx) },
 		"snapshots abc":   func() error { _, err := r.SnapshotsByID(ctx, "abc"); return err },
 		"snapshots --tag": func() error { _, err := r.SnapshotsAll(ctx); return err },
-		"restore":         func() error { return r.Restore(ctx, "abc", "/", []string{"/data"}) },
+		"restore":         func() error { return r.Restore(ctx, "abc", "/", []string{"/data"}, true) },
 		"dump": func() error {
 			reader, err := r.Dump(ctx, "abc", "/dump.sql")
 			if err != nil {
@@ -587,5 +597,146 @@ func TestInitRepoProbeDoesNotLock(t *testing.T) {
 	}
 	if got := invocations(); !reflect.DeepEqual(got, []string{"cat config --no-lock"}) {
 		t.Errorf("restic invocations = %q, want a probe without a lock", got)
+	}
+}
+
+func TestMain(m *testing.M) { restictest.Main(m) }
+
+// readerFunc is an io.Reader made of a function.
+type readerFunc func(p []byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+// failing returns a reader that emits some data and fails with err once the
+// backup is reading.
+func failing(bin restictest.Binary, err error) io.Reader {
+	return io.MultiReader(strings.NewReader("CREATE TABLE t;"), readerFunc(func([]byte) (int, error) {
+		bin.WaitReading()
+		return 0, err
+	}))
+}
+
+func backupStdin(t *testing.T, ctx context.Context, reader io.Reader) (string, error) {
+	t.Helper()
+	type result struct {
+		id  string
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		id, err := New("").BackupFromStdin(ctx, "dump.sql", reader, nil)
+		done <- result{id, err}
+	}()
+	select {
+	case res := <-done:
+		return res.id, res.err
+	case <-time.After(8 * time.Second):
+		t.Fatal("BackupFromStdin() still blocked after 8s")
+		return "", nil
+	}
+}
+
+func TestBackupFromStdinCommitsCompleteInput(t *testing.T) {
+	restictest.Install(t, restictest.Stops)
+	id, err := backupStdin(t, context.Background(), strings.NewReader(strings.Repeat("x", 1<<20)))
+	if id != restictest.SnapshotID || err != nil {
+		t.Fatalf("BackupFromStdin() = %q, %v, want the snapshot", id, err)
+	}
+}
+
+func TestBackupFromStdinReadErrorPreventsCommit(t *testing.T) {
+	bin := restictest.Install(t, restictest.Stops)
+	broken := errors.New("dump died")
+	id, err := backupStdin(t, context.Background(), failing(bin, broken))
+	if !errors.Is(err, broken) {
+		t.Errorf("error = %v, want the reader's error", err)
+	}
+	if id != "" {
+		t.Errorf("snapshot = %q, want none committed", id)
+	}
+}
+
+// A restic that ignores the interrupt must be killed while its stdin is still
+// open, since it would commit at the end of it.
+func TestBackupFromStdinKillsUnresponsiveRestic(t *testing.T) {
+	orig := interruptWaitDelay
+	interruptWaitDelay = 300 * time.Millisecond
+	t.Cleanup(func() { interruptWaitDelay = orig })
+
+	bin := restictest.Install(t, restictest.Ignores)
+	broken := errors.New("dump died")
+	source := failing(bin, broken)
+	early := make(chan bool, 1)
+	id, err := backupStdin(t, context.Background(), readerFunc(func(p []byte) (int, error) {
+		n, err := source.Read(p)
+		if err != nil {
+			time.AfterFunc(interruptWaitDelay/2, func() { early <- bin.SawEOF() })
+		}
+		return n, err
+	}))
+	if !errors.Is(err, broken) || id != "" {
+		t.Errorf("BackupFromStdin() = %q, %v, want no snapshot and the reader's error", id, err)
+	}
+	if <-early {
+		t.Error("stdin was closed before the interrupted restic had stopped")
+	}
+}
+
+func TestBackupFromStdinCancelled(t *testing.T) {
+	bin := restictest.Install(t, restictest.Stops)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// The reader never returns, not even on cancellation.
+	block := make(chan struct{})
+	defer close(block)
+	id, err := backupStdin(t, ctx, readerFunc(func([]byte) (int, error) {
+		bin.WaitReading()
+		cancel()
+		<-block
+		return 0, io.EOF
+	}))
+	if !errors.Is(err, context.Canceled) || id != "" {
+		t.Errorf("BackupFromStdin() = %q, %v, want no snapshot and context.Canceled", id, err)
+	}
+}
+
+// A restic that fails by itself is reported at once, although the dump is
+// silent and its Read still pending.
+func TestBackupFromStdinResticFailsWhileReaderBlocked(t *testing.T) {
+	fakeDumpBinary(t, `{"message_type":"summary","snapshot_id":"abc123"}`, 3)
+	block := make(chan struct{})
+	defer close(block)
+	id, err := backupStdin(t, context.Background(), readerFunc(func([]byte) (int, error) {
+		<-block
+		return 0, io.EOF
+	}))
+	if err == nil || !strings.Contains(err.Error(), "exit status 3") {
+		t.Errorf("error = %v, want restic's exit status", err)
+	}
+	if id != "abc123" {
+		t.Errorf("snapshot = %q, want the committed one for cleanup", id)
+	}
+}
+
+func TestNoticeWriter(t *testing.T) {
+	for _, writes := range [][]string{
+		{"signal interrupt received, cleaning up\n"},
+		{"warning\nsignal interrupt rec", "eived, clea", "ning up", " again received, cleaning up"},
+	} {
+		var out strings.Builder
+		seen := 0
+		w := &noticeWriter{w: &out, notice: interruptNotice, seen: func() { seen++ }}
+		for _, s := range writes {
+			if _, err := io.WriteString(w, s); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if seen != 1 {
+			t.Errorf("%q: notice seen %d times, want once", writes, seen)
+		}
+		if out.String() != strings.Join(writes, "") {
+			t.Errorf("output = %q, want it passed through", out.String())
+		}
 	}
 }

@@ -1,6 +1,7 @@
 package restore
 
 import (
+	"context"
 	"path"
 	"strings"
 
@@ -8,22 +9,79 @@ import (
 	"github.com/scootec/rdb/internal/docker"
 )
 
-// usersOf returns the containers that may be writing to any of the given
-// paths, in the given order. rdb's own container is never one of them.
-func usersOf(paths []string, active []docker.ActiveContainer) []docker.ActiveContainer {
+// findUsers returns the containers that may be writing to any of the given
+// paths, most recently created first. rdb's own container is never one of
+// them, as far as it can be recognised.
+func (r *Restorer) findUsers(ctx context.Context, paths []string) ([]docker.ActiveContainer, error) {
+	active, err := r.dc.ActiveContainers(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	// A volume can be backed by a host directory. Both are then paths to the
+	// same files, on the side of the snapshot and on that of a container.
+	devices := map[string]string{} // by volume name, to look each up once
+	device := func(volume string) (string, error) {
+		dir, known := devices[volume]
+		if !known {
+			var err error
+			if dir, err = r.dc.VolumeDevice(ctx, volume); err != nil {
+				return "", err
+			}
+			devices[volume] = dir
+		}
+		return dir, nil
+	}
+
+	var targets []string
+	for _, p := range paths {
+		p = path.Clean(p)
+		targets = append(targets, p)
+		if name := volumeName(p); name != "" {
+			dir, err := device(name)
+			if err != nil {
+				return nil, err
+			}
+			if dir != "" {
+				inVolume := strings.TrimPrefix(p, docker.VolumesDir+"/"+name)
+				targets = append(targets, path.Join(dir, strings.TrimPrefix(inVolume, "/_data")))
+			}
+		}
+	}
+
 	var users []docker.ActiveContainer
 	for _, ctr := range active {
-		if !ctr.Self && usesAny(ctr.Mounts, paths) {
+		if ctr.Self {
+			continue
+		}
+		var mounts []container.MountPoint
+		for _, m := range ctr.Mounts {
+			if !m.RW {
+				continue
+			}
+			mounts = append(mounts, m)
+			if m.Type == "volume" && m.Name != "" {
+				dir, err := device(m.Name)
+				if err != nil {
+					return nil, err
+				}
+				if dir != "" {
+					m.Source = dir
+					mounts = append(mounts, m)
+				}
+			}
+		}
+		if usesAny(mounts, targets) {
 			users = append(users, ctr)
 		}
 	}
-	return users
+	return users, nil
 }
 
 func usesAny(mounts []container.MountPoint, paths []string) bool {
 	for _, m := range mounts {
 		for _, p := range paths {
-			if uses(m, path.Clean(p)) {
+			if uses(m, p) {
 				return true
 			}
 		}

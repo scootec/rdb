@@ -21,6 +21,7 @@ type fakeDaemon struct {
 	lists   [][]container.Summary
 	inspect map[string]container.InspectResponse
 	listed  int
+	volumes map[string]string // JSON by name
 }
 
 func (f *fakeDaemon) client(t *testing.T) *Client {
@@ -48,6 +49,16 @@ func (f *fakeDaemon) client(t *testing.T) *Client {
 			return
 		}
 		reply(w, http.StatusNotFound, map[string]string{"message": "No such container"})
+	})
+	mux.HandleFunc("GET /v1.47/volumes/{name}", func(w http.ResponseWriter, r *http.Request) {
+		switch body, ok := f.volumes[r.PathValue("name")]; {
+		case !ok:
+			reply(w, http.StatusNotFound, map[string]string{"message": "no such volume"})
+		case body == "":
+			reply(w, http.StatusInternalServerError, map[string]string{"message": "driver is broken"})
+		default:
+			reply(w, http.StatusOK, json.RawMessage(body))
+		}
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
@@ -226,5 +237,48 @@ func TestRunState(t *testing.T) {
 	}
 	if _, err := c.RunState(context.Background(), "gone"); err == nil {
 		t.Error("RunState() of a missing container succeeded")
+	}
+}
+
+func TestVolumeDevice(t *testing.T) {
+	c := (&fakeDaemon{volumes: map[string]string{
+		"plain":  `{"Driver":"local","Options":null}`,
+		"bind":   `{"Driver":"local","Options":{"type":"none","o":"bind","device":"/srv/data"}}`,
+		"rbind":  `{"Driver":"local","Options":{"type":"none","o":"rw, rbind","device":"/srv/data"}}`,
+		"nfs":    `{"Driver":"local","Options":{"type":"nfs","o":"addr=10.0.0.1","device":":/export"}}`,
+		"plugin": `{"Driver":"other","Options":{"o":"bind","device":"/srv/data"}}`,
+		"broken": "",
+	}}).client(t)
+	for name, want := range map[string]string{"plain": "", "bind": "/srv/data", "rbind": "/srv/data", "nfs": "", "plugin": "", "missing": ""} {
+		if got, err := c.VolumeDevice(context.Background(), name); err != nil || got != want {
+			t.Errorf("VolumeDevice(%s) = %q, %v; want %q", name, got, err, want)
+		}
+	}
+	if _, err := c.VolumeDevice(context.Background(), "broken"); err == nil || !strings.Contains(err.Error(), "driver is broken") {
+		t.Errorf("VolumeDevice(broken) error = %v, want the daemon's", err)
+	}
+}
+
+func TestSharedNetworkMarksPossibleSelf(t *testing.T) {
+	labels := map[string]string{"rdb.volumes": "true"}
+	f := &fakeDaemon{}
+	owner, joined, other := f.add("vpn", container.StateRunning, labels), f.add("rdb", container.StateRunning, labels), f.add("app", container.StateRunning, labels)
+	joined.HostConfig.NetworkMode = "container:vpn"
+	f.lists = [][]container.Summary{{owner, joined, other}}
+	c := f.client(t)
+	c.selfID = "vpn"
+
+	inv, err := c.Inventory(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	active, err := c.ActiveContainers(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []bool{true, true, false} {
+		if inv.Running[i].MaybeSelf != want || inv.Running[i].Self || active[i].MaybeSelf != want || active[i].Self {
+			t.Errorf("%s: MaybeSelf = %t and %t, want %t and not Self", active[i].Name, inv.Running[i].MaybeSelf, active[i].MaybeSelf, want)
+		}
 	}
 }

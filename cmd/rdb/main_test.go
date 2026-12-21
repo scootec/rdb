@@ -8,7 +8,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/scootec/rdb/internal/restic"
 	"github.com/scootec/rdb/internal/restore"
 )
 
@@ -109,5 +111,28 @@ func TestParseRestoreArgs(t *testing.T) {
 				t.Errorf("parseRestoreArgs(%v) = %+v, want %+v", tt.args, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestPrintSnapshots(t *testing.T) {
+	snaps := []restic.Snapshot{
+		{ShortID: "abc123", Time: "2026-03-28T02:00:00Z", Paths: []string{"/srv/a"}, Tags: []string{"rdb", "volume", "project:myapp", "service:app"}},
+		{ShortID: "def456", Time: "2026-03-28T02:00:00Z", Paths: []string{"/srv/b"}, Tags: []string{"incomplete", "project:myapp", "rdb", "service:app", "volume"}},
+	}
+	var out bytes.Buffer
+	printSnapshots(&out, snaps, time.UTC)
+
+	var got [][]string
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		got = append(got, strings.Fields(line))
+	}
+	want := [][]string{
+		{"ID", "Time", "Type", "Project", "Service", "Path", "State"},
+		{"--", "----", "----", "-------", "-------", "----", "-----"},
+		{"abc123", "2026-03-28", "02:00", "volume", "myapp", "app", "/srv/a"},
+		{"def456", "2026-03-28", "02:00", "volume", "myapp", "app", "/srv/b", "incomplete"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("table = %q, want %q", got, want)
 	}
 }

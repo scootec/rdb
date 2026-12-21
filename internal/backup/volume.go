@@ -89,6 +89,12 @@ func (o *Orchestrator) planVolumes(ctr docker.ContainerInfo) volumePlan {
 		plan.stop = false
 		problem("rdb cannot stop its own container (remove its rdb.volumes.stop-during-backup label)")
 	}
+	if plan.stop && ctr.MaybeSelf {
+		plan.stop = false
+		problem("it was not stopped for its volume backup, because it may be the container rdb runs in: " +
+			"it shares a network with rdb, which makes the two hard to tell apart " +
+			"(give rdb its own network, or remove the rdb.volumes.stop-during-backup label)")
+	}
 
 	for _, entry := range ctr.VolumesInclude {
 		if !mountedAt(ctr.Mounts, entry) {

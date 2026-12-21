@@ -22,8 +22,10 @@ const VolumesDir = "/var/lib/docker/volumes"
 type ContainerInfo struct {
 	ID   string
 	Name string
-	// Self is set for the container this process runs in.
-	Self bool
+	// Self is set for the container this process runs in, and MaybeSelf for
+	// each that may be it when that cannot be determined.
+	Self      bool
+	MaybeSelf bool
 
 	// Compose metadata
 	Project string
@@ -41,8 +43,10 @@ type ContainerInfo struct {
 // Client wraps the Docker Engine API client.
 type Client struct {
 	cli *client.Client
-	// selfID identifies the container this process runs in, see isSelf.
+	// selfID identifies the container this process runs in, see findSelf.
 	selfID string
+	// viaSocket is set if Docker is reached through its Unix socket.
+	viaSocket bool
 }
 
 // New creates a new Client using the DOCKER_HOST environment variable (or default socket).
@@ -51,7 +55,11 @@ func New() (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("creating docker client: %w", err)
 	}
-	return &Client{cli: cli, selfID: ownContainerID()}, nil
+	return &Client{
+		cli:       cli,
+		selfID:    ownContainerID(),
+		viaSocket: strings.HasPrefix(cli.DaemonHost(), "unix://"),
+	}, nil
 }
 
 // Close releases the underlying Docker client resources.
@@ -106,6 +114,7 @@ func (c *Client) takeInventory(ctx context.Context) (inv Inventory, vanished []s
 		return Inventory{}, nil, fmt.Errorf("listing containers: %w", err)
 	}
 
+	self := c.findSelf(list.Items)
 	for _, ctr := range list.Items {
 		if !hasRDBLabel(ctr.Labels) || strings.EqualFold(ctr.Labels["com.docker.compose.oneoff"], "true") {
 			continue
@@ -123,7 +132,8 @@ func (c *Client) takeInventory(ctx context.Context) (inv Inventory, vanished []s
 			// It may have stopped since it was listed.
 			if res.Container.State == nil || res.Container.State.Status == container.StateRunning {
 				info := containerInfo(res.Container)
-				info.Self = c.isSelf(ctr.ID, list.Items)
+				info.Self = ctr.ID == self.id
+				info.MaybeSelf = self.candidates[ctr.ID]
 				inv.Running = append(inv.Running, info)
 				continue
 			}
@@ -162,9 +172,11 @@ func summaryName(ctr container.Summary) string {
 type ActiveContainer struct {
 	ID   string
 	Name string
-	// Self is set for the container this process runs in.
-	Self   bool
-	Mounts []container.MountPoint
+	// Self is set for the container this process runs in, and MaybeSelf for
+	// each that may be it when that cannot be determined.
+	Self      bool
+	MaybeSelf bool
+	Mounts    []container.MountPoint
 }
 
 // ActiveContainers lists all active containers, whatever their labels, most
@@ -177,6 +189,7 @@ func (c *Client) ActiveContainers(ctx context.Context) ([]ActiveContainer, error
 		return nil, fmt.Errorf("listing containers: %w", err)
 	}
 
+	self := c.findSelf(list.Items)
 	var active []ActiveContainer
 	for _, ctr := range list.Items {
 		switch ctr.State {
@@ -184,13 +197,38 @@ func (c *Client) ActiveContainers(ctx context.Context) ([]ActiveContainer, error
 			continue
 		}
 		active = append(active, ActiveContainer{
-			ID:     ctr.ID,
-			Name:   summaryName(ctr),
-			Self:   c.isSelf(ctr.ID, list.Items),
-			Mounts: ctr.Mounts,
+			ID:        ctr.ID,
+			Name:      summaryName(ctr),
+			Self:      ctr.ID == self.id,
+			MaybeSelf: self.candidates[ctr.ID],
+			Mounts:    ctr.Mounts,
 		})
 	}
 	return active, nil
+}
+
+// VolumeDevice returns the host directory that backs the named volume if it was
+// created with one (driver_opts "o: bind" and "device: /srv/data"). Such a
+// volume and a bind mount of that directory are the same files, which the
+// volume's own path does not show. It returns "" for any other volume, and
+// for one that does not exist.
+func (c *Client) VolumeDevice(ctx context.Context, name string) (string, error) {
+	res, err := c.cli.VolumeInspect(ctx, name, client.VolumeInspectOptions{})
+	if cerrdefs.IsNotFound(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("inspecting volume %s: %w", name, err)
+	}
+	if res.Volume.Driver != "local" {
+		return "", nil
+	}
+	for _, option := range strings.Split(res.Volume.Options["o"], ",") {
+		if option = strings.TrimSpace(option); option == "bind" || option == "rbind" {
+			return res.Volume.Options["device"], nil
+		}
+	}
+	return "", nil
 }
 
 // StopTimeout is how long a container gets to exit after the stop signal

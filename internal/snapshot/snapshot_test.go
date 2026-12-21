@@ -54,6 +54,8 @@ func TestPersistedFormat(t *testing.T) {
 
 		{"partial dump", Identity{Kind: MySQL, Project: "myapp", Service: "db", Partial: true},
 			[]string{"rdb", "mysql", "project:myapp", "service:db", "partial"}, "databases/myapp/db/mysql/all_databases.sql"},
+		{"incomplete volume", Identity{Kind: Volume, Project: "myapp", Service: "app", Incomplete: true},
+			[]string{"rdb", "volume", "project:myapp", "service:app", "incomplete"}, ""},
 	}
 
 	for _, tt := range tests {

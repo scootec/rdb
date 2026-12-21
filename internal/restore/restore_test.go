@@ -20,6 +20,8 @@ type fakeDocker struct {
 	*dockertest.Engine
 	active    []docker.ActiveContainer
 	activeErr error
+	devices   map[string]string // of volumes, by name
+	deviceErr error
 	target    *docker.ContainerInfo // what FindContainer finds
 
 	importErr error
@@ -28,6 +30,10 @@ type fakeDocker struct {
 
 func (f *fakeDocker) ActiveContainers(context.Context) ([]docker.ActiveContainer, error) {
 	return f.active, f.activeErr
+}
+
+func (f *fakeDocker) VolumeDevice(_ context.Context, name string) (string, error) {
+	return f.devices[name], f.deviceErr
 }
 
 func (f *fakeDocker) FindContainer(context.Context, snapshot.Identity) (*docker.ContainerInfo, error) {
@@ -60,8 +66,12 @@ func (f *fakeRestic) SnapshotsByID(context.Context, string) ([]restic.Snapshot, 
 	return []restic.Snapshot{*f.snapshot}, f.listErr
 }
 
-func (f *fakeRestic) Restore(_ context.Context, id, target string, includes []string) error {
-	f.record("restore %s to %s: %s", id, target, strings.Join(includes, " "))
+func (f *fakeRestic) Restore(_ context.Context, id, target string, includes []string, exact bool) error {
+	verb := "restore"
+	if !exact {
+		verb = "merge"
+	}
+	f.record("%s %s to %s: %s", verb, id, target, strings.Join(includes, " "))
 	return f.err
 }
 

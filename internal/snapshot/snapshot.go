@@ -21,6 +21,11 @@ const ManagedTag = "rdb"
 // data and are excluded from listing and restore.
 const PartialTag = "partial"
 
+// IncompleteTag marks a snapshot of a volume from which files are missing
+// because they could not be read. It can be restored, but the absence of a
+// file in it says nothing.
+const IncompleteTag = "incomplete"
+
 const (
 	projectPrefix = "project:"
 	servicePrefix = "service:"
@@ -53,6 +58,8 @@ type Identity struct {
 	Project string // Compose project, empty for a container outside Compose
 	Service string // Compose service, or the container name if it has none
 	Partial bool   // truncated dump, see PartialTag
+
+	Incomplete bool // files are missing, see IncompleteTag
 }
 
 // New returns the identity of a backup taken from the given container. A
@@ -74,6 +81,9 @@ func Parse(tags []string) Identity {
 	for _, tag := range tags {
 		if tag == PartialTag {
 			id.Partial = true
+		}
+		if tag == IncompleteTag {
+			id.Incomplete = true
 		}
 		if kind := Kind(tag); id.Kind == "" && (kind == Volume || kind.IsDatabase()) {
 			id.Kind = kind
@@ -102,6 +112,9 @@ func (id Identity) Tags() []string {
 	tags = append(tags, servicePrefix+id.Service)
 	if id.Partial {
 		tags = append(tags, PartialTag)
+	}
+	if id.Incomplete {
+		tags = append(tags, IncompleteTag)
 	}
 	return tags
 }

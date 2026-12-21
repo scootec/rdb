@@ -190,9 +190,16 @@ func runSnapshots(cfg *config.Config) {
 		return
 	}
 
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "ID\tTime\tType\tProject\tService\tPath")
-	fmt.Fprintln(w, "--\t----\t----\t-------\t-------\t----")
+	printSnapshots(os.Stdout, snaps, cfg.Location)
+}
+
+// printSnapshots writes a table of snapshots. State is the last column so that
+// the others keep their position, and is empty unless there is something wrong
+// with the snapshot.
+func printSnapshots(out io.Writer, snaps []restic.Snapshot, loc *time.Location) {
+	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "ID\tTime\tType\tProject\tService\tPath\tState")
+	fmt.Fprintln(w, "--\t----\t----\t-------\t-------\t----\t-----")
 	for _, snap := range snaps {
 		id := snapshot.Parse(snap.Tags)
 		snapType := string(id.Kind)
@@ -206,9 +213,13 @@ func runSnapshots(cfg *config.Config) {
 		t, err := time.Parse(time.RFC3339Nano, snap.Time)
 		timeStr := snap.Time
 		if err == nil {
-			timeStr = t.In(cfg.Location).Format("2006-01-02 15:04")
+			timeStr = t.In(loc).Format("2006-01-02 15:04")
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", snap.ShortID, timeStr, snapType, id.Project, id.Service, path)
+		state := ""
+		if id.Incomplete {
+			state = "incomplete"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", snap.ShortID, timeStr, snapType, id.Project, id.Service, path, state)
 	}
 	w.Flush()
 }
