@@ -9,6 +9,7 @@ import (
 	"github.com/scootec/rdb/internal/config"
 	"github.com/scootec/rdb/internal/docker"
 	"github.com/scootec/rdb/internal/restic"
+	"github.com/scootec/rdb/internal/snapshot"
 )
 
 // Orchestrator discovers containers and runs backups.
@@ -120,8 +121,8 @@ func (o *Orchestrator) backupContainer(ctx context.Context, ctr docker.Container
 
 	return runWithHooks(ctx, o.dc, ctr, func(ctx context.Context) error {
 		return runBackupSteps(ctx, ctr,
-			func(ctx context.Context, dbType string) error {
-				return dumpDatabase(ctx, o.dc, o.rc, ctr, dbType)
+			func(ctx context.Context, kind snapshot.Kind) error {
+				return dumpDatabase(ctx, o.dc, o.rc, ctr, kind)
 			},
 			func(ctx context.Context) error {
 				return backupVolumes(ctx, o.dc, o.rc, ctr, o.cfg.ExcludeBindMounts)
@@ -134,20 +135,20 @@ func (o *Orchestrator) backupContainer(ctx context.Context, ctr docker.Container
 // the database up and accepting connections, while the volume backup may
 // stop and restart the container (rdb.volumes.stop-during-backup) — a dump
 // started right after that restart would race the database's startup.
-func runBackupSteps(ctx context.Context, ctr docker.ContainerInfo, dump func(context.Context, string) error, volumes func(context.Context) error) error {
+func runBackupSteps(ctx context.Context, ctr docker.ContainerInfo, dump func(context.Context, snapshot.Kind) error, volumes func(context.Context) error) error {
 	dbs := []struct {
 		enabled bool
-		dbType  string
+		kind    snapshot.Kind
 	}{
-		{ctr.PostgresEnabled, "postgres"},
-		{ctr.MySQLEnabled, "mysql"},
-		{ctr.MariaDBEnabled, "mariadb"},
+		{ctr.PostgresEnabled, snapshot.Postgres},
+		{ctr.MySQLEnabled, snapshot.MySQL},
+		{ctr.MariaDBEnabled, snapshot.MariaDB},
 	}
 	for _, db := range dbs {
 		if !db.enabled {
 			continue
 		}
-		if err := dump(ctx, db.dbType); err != nil {
+		if err := dump(ctx, db.kind); err != nil {
 			return err
 		}
 	}

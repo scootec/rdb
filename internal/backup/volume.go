@@ -10,6 +10,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/scootec/rdb/internal/docker"
 	"github.com/scootec/rdb/internal/restic"
+	"github.com/scootec/rdb/internal/snapshot"
 )
 
 // backupVolumes backs up the volumes mounted to the given container.
@@ -46,7 +47,7 @@ func backupVolumes(ctx context.Context, dc *docker.Client, rc *restic.Runner, ct
 			continue
 		}
 
-		tags := buildTags(ctr, "volume")
+		tags := snapshot.New(snapshot.Volume, ctr.Project, ctr.Service, ctr.Name).Tags()
 		log.Info().
 			Str("container", ctr.Name).
 			Str("path", hostPath).

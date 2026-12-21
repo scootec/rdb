@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
+	"github.com/scootec/rdb/internal/snapshot"
 )
 
 // Snapshot represents a restic snapshot returned by "restic snapshots --json".
@@ -24,21 +25,6 @@ type Snapshot struct {
 	Paths    []string `json:"paths"`
 	Tags     []string `json:"tags"`
 	Hostname string   `json:"hostname"`
-}
-
-// TagPartial marks a snapshot created from a database dump that later
-// reported failure and could not be deleted. Such snapshots hold truncated
-// data and are excluded from listing and restore.
-const TagPartial = "partial"
-
-// HasTag reports whether the snapshot carries the given tag.
-func (s Snapshot) HasTag(tag string) bool {
-	for _, t := range s.Tags {
-		if t == tag {
-			return true
-		}
-	}
-	return false
 }
 
 // RetentionPolicy specifies how many snapshots to keep.
@@ -263,11 +249,6 @@ func parseBackupSummary(out []byte) string {
 	return ""
 }
 
-// Snapshots runs "restic snapshots --latest 1" to verify the repository is accessible.
-func (r *Runner) Snapshots(ctx context.Context) error {
-	return r.run(ctx, nil, "snapshots", "--latest", "1")
-}
-
 // Forget removes old snapshots according to the retention policy.
 // Only rdb-managed snapshots (tag "rdb") are considered, so foreign snapshots
 // in a shared repository are never touched.
@@ -283,7 +264,7 @@ func forgetArgs(policy RetentionPolicy) []string {
 	// projects/services/components independent of hostname.
 	args := []string{
 		"forget",
-		"--tag", "rdb",
+		"--tag", snapshot.ManagedTag,
 		"--group-by", "paths,tags",
 		"--keep-daily", strconv.Itoa(policy.Daily),
 		"--keep-weekly", strconv.Itoa(policy.Weekly),
@@ -346,7 +327,7 @@ func (r *Runner) SnapshotsByID(ctx context.Context, id string) ([]Snapshot, erro
 // SnapshotsAll returns all rdb-managed snapshots, excluding partial-tagged
 // snapshots left behind by failed database dumps.
 func (r *Runner) SnapshotsAll(ctx context.Context) ([]Snapshot, error) {
-	out, err := r.runCapture(ctx, nil, "snapshots", "--tag", "rdb", "--json")
+	out, err := r.runCapture(ctx, nil, "snapshots", "--tag", snapshot.ManagedTag, "--json")
 	if err != nil {
 		return nil, err
 	}
@@ -361,7 +342,7 @@ func (r *Runner) SnapshotsAll(ctx context.Context) ([]Snapshot, error) {
 func excludePartial(snaps []Snapshot) []Snapshot {
 	kept := make([]Snapshot, 0, len(snaps))
 	for _, s := range snaps {
-		if !s.HasTag(TagPartial) {
+		if !snapshot.Parse(s.Tags).Partial {
 			kept = append(kept, s)
 		}
 	}

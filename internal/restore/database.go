@@ -9,14 +9,17 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/scootec/rdb/internal/dbcmd"
 	"github.com/scootec/rdb/internal/restic"
+	"github.com/scootec/rdb/internal/snapshot"
 )
 
 // restoreDatabase restores a database snapshot by piping the SQL dump into the
 // target container, or writing it to a file if OutputPath is set.
-func (r *Restorer) restoreDatabase(ctx context.Context, snap restic.Snapshot, dbType string, opts Options) error {
-	dumpPath := snap.Paths[0]
+func (r *Restorer) restoreDatabase(ctx context.Context, snap restic.Snapshot, id snapshot.Identity, opts Options) error {
+	if len(snap.Paths) == 0 {
+		return fmt.Errorf("snapshot %s has no recorded paths — cannot locate the dump", snap.ShortID)
+	}
 
-	reader, err := r.rc.Dump(ctx, snap.ID, dumpPath)
+	reader, err := r.rc.Dump(ctx, snap.ID, snap.Paths[0])
 	if err != nil {
 		return fmt.Errorf("restic dump: %w", err)
 	}
@@ -28,17 +31,16 @@ func (r *Restorer) restoreDatabase(ctx context.Context, snap restic.Snapshot, db
 	}
 
 	// Import into running container
-	project := parseTagValue(snap, "project")
-	service := parseTagValue(snap, "service")
-	if service == "" {
+	if id.Service == "" {
 		return fmt.Errorf("snapshot %s has no service tag — cannot locate target container", snap.ShortID)
 	}
 
-	ctr, err := r.dc.FindContainer(ctx, project, service)
+	ctr, err := r.dc.FindContainer(ctx, id)
 	if err != nil {
 		return fmt.Errorf("finding target container: %w (use --output to extract the dump to a file instead)", err)
 	}
 
+	dbType := string(id.Kind)
 	cmd, extraEnv, err := dbcmd.ImportCmd(ctr.Env, dbType)
 	if err != nil {
 		return fmt.Errorf("building import command for %s: %w", ctr.Name, err)

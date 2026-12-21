@@ -3,11 +3,13 @@ package backup
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/scootec/rdb/internal/docker"
+	"github.com/scootec/rdb/internal/snapshot"
 )
 
 func TestDiscoveryErrors(t *testing.T) {
@@ -44,11 +46,11 @@ func TestDiscoveryErrors(t *testing.T) {
 
 // recordSteps returns fake dump/volume steps that record their order and
 // fail on the named step.
-func recordSteps(order *[]string, failOn string) (func(context.Context, string) error, func(context.Context) error) {
-	dump := func(_ context.Context, dbType string) error {
-		*order = append(*order, dbType)
-		if dbType == failOn {
-			return errors.New(dbType + " failed")
+func recordSteps(order *[]string, failOn string) (func(context.Context, snapshot.Kind) error, func(context.Context) error) {
+	dump := func(_ context.Context, kind snapshot.Kind) error {
+		*order = append(*order, string(kind))
+		if string(kind) == failOn {
+			return fmt.Errorf("%s failed", kind)
 		}
 		return nil
 	}

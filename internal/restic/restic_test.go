@@ -73,22 +73,12 @@ func TestTagAddArgs(t *testing.T) {
 func TestExcludePartial(t *testing.T) {
 	snaps := []Snapshot{
 		{ShortID: "good1", Tags: []string{"rdb", "postgres"}},
-		{ShortID: "bad", Tags: []string{"rdb", "mysql", TagPartial}},
+		{ShortID: "bad", Tags: []string{"rdb", "mysql", "partial"}},
 		{ShortID: "good2", Tags: []string{"rdb", "volume"}},
 	}
 	got := excludePartial(snaps)
 	if len(got) != 2 || got[0].ShortID != "good1" || got[1].ShortID != "good2" {
 		t.Errorf("excludePartial() = %v, want partial-tagged snapshot removed", got)
-	}
-}
-
-func TestSnapshotHasTag(t *testing.T) {
-	snap := Snapshot{Tags: []string{"rdb", "mysql"}}
-	if !snap.HasTag("mysql") {
-		t.Error("HasTag(mysql) = false, want true")
-	}
-	if snap.HasTag(TagPartial) {
-		t.Error("HasTag(partial) = true, want false")
 	}
 }
 

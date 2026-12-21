@@ -1,13 +1,25 @@
 package restore
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/scootec/rdb/internal/snapshot"
 )
+
+func TestRestoreDatabaseWithoutPathsFails(t *testing.T) {
+	snap := snapWithTags("rdb", "postgres", "service:db")
+
+	err := (&Restorer{}).restoreDatabase(context.Background(), snap, snapshot.Parse(snap.Tags), Options{})
+	if err == nil || !strings.Contains(err.Error(), "no recorded paths") {
+		t.Fatalf("restoreDatabase() error = %v, want an error about missing paths", err)
+	}
+}
 
 func TestDumpToFileWritesDump(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "dump.sql")

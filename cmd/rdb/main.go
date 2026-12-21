@@ -22,6 +22,7 @@ import (
 	"github.com/scootec/rdb/internal/restic"
 	"github.com/scootec/rdb/internal/restore"
 	"github.com/scootec/rdb/internal/scheduler"
+	"github.com/scootec/rdb/internal/snapshot"
 )
 
 func main() {
@@ -251,9 +252,11 @@ func runSnapshots(cfg *config.Config) {
 	fmt.Fprintln(w, "ID\tTime\tType\tProject\tService\tPath")
 	fmt.Fprintln(w, "--\t----\t----\t-------\t-------\t----")
 	for _, snap := range snaps {
-		snapType := snapshotType(snap)
-		project := tagValue(snap, "project")
-		service := tagValue(snap, "service")
+		id := snapshot.Parse(snap.Tags)
+		snapType := string(id.Kind)
+		if snapType == "" {
+			snapType = "unknown"
+		}
 		path := ""
 		if len(snap.Paths) > 0 {
 			path = snap.Paths[0]
@@ -263,28 +266,9 @@ func runSnapshots(cfg *config.Config) {
 		if err == nil {
 			timeStr = t.In(cfg.Location).Format("2006-01-02 15:04")
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", snap.ShortID, timeStr, snapType, project, service, path)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", snap.ShortID, timeStr, snapType, id.Project, id.Service, path)
 	}
 	w.Flush()
-}
-
-func snapshotType(snap restic.Snapshot) string {
-	for _, tag := range snap.Tags {
-		switch tag {
-		case "volume", "postgres", "mysql", "mariadb":
-			return tag
-		}
-	}
-	return "unknown"
-}
-
-func tagValue(snap restic.Snapshot, prefix string) string {
-	for _, t := range snap.Tags {
-		if strings.HasPrefix(t, prefix+":") {
-			return strings.TrimPrefix(t, prefix+":")
-		}
-	}
-	return ""
 }
 
 const restoreUsage = "Usage: rdb restore <snapshot-id> [--output <path>] [--stop] [--force]"

@@ -9,6 +9,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/scootec/rdb/internal/docker"
 	"github.com/scootec/rdb/internal/restic"
+	"github.com/scootec/rdb/internal/snapshot"
 )
 
 // runningAction is what to do when the owning container of a volume snapshot
@@ -38,12 +39,12 @@ func decideRunningAction(force, stop bool) runningAction {
 // The restore is scoped to the snapshot's backed-up paths, and the owning
 // container (located via the snapshot's project/service tags) must not be
 // running unless --force or --stop is given.
-func (r *Restorer) restoreVolume(ctx context.Context, snap restic.Snapshot, opts Options) error {
+func (r *Restorer) restoreVolume(ctx context.Context, snap restic.Snapshot, id snapshot.Identity, opts Options) error {
 	if len(snap.Paths) == 0 {
 		return fmt.Errorf("snapshot %s has no recorded paths — cannot scope restore", snap.ShortID)
 	}
 
-	restart, err := r.guardOwningContainer(ctx, snap, opts)
+	restart, err := r.guardOwningContainer(ctx, snap, id, opts)
 	if err != nil {
 		return err
 	}
@@ -71,19 +72,17 @@ func (r *Restorer) restoreVolume(ctx context.Context, snap restic.Snapshot, opts
 // guardOwningContainer refuses to restore over a running container unless
 // --force or --stop is given. With --stop it stops the container and returns a
 // restart function the caller must invoke after the restore.
-func (r *Restorer) guardOwningContainer(ctx context.Context, snap restic.Snapshot, opts Options) (restart func(), err error) {
-	project := parseTagValue(snap, "project")
-	service := parseTagValue(snap, "service")
-	if service == "" {
+func (r *Restorer) guardOwningContainer(ctx context.Context, snap restic.Snapshot, id snapshot.Identity, opts Options) (restart func(), err error) {
+	if id.Service == "" {
 		log.Warn().
 			Str("snapshot", snap.ShortID).
 			Msg("snapshot has no service tag — cannot check whether the owning container is running")
 		return nil, nil
 	}
 
-	ctr, err := r.dc.FindContainer(ctx, project, service)
+	ctr, err := r.dc.FindContainer(ctx, id)
 	if errors.Is(err, docker.ErrContainerNotFound) {
-		log.Debug().Str("service", service).Msg("owning container is not running — safe to restore")
+		log.Debug().Str("service", id.Service).Msg("owning container is not running — safe to restore")
 		return nil, nil
 	}
 	if err != nil {
@@ -116,6 +115,6 @@ func (r *Restorer) guardOwningContainer(ctx context.Context, snap restic.Snapsho
 	default:
 		return nil, fmt.Errorf(
 			"container %s (project=%q service=%q) is running — stop it first, pass --stop to stop and restart it around the restore, or --force to restore anyway",
-			ctr.Name, project, service)
+			ctr.Name, id.Project, id.Service)
 	}
 }

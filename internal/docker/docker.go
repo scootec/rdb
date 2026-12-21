@@ -10,6 +10,7 @@ import (
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 	"github.com/rs/zerolog/log"
+	"github.com/scootec/rdb/internal/snapshot"
 )
 
 const labelPrefix = "rdb."
@@ -237,13 +238,13 @@ func (c *Client) StartContainer(ctx context.Context, containerID string) error {
 }
 
 // ErrContainerNotFound is returned by FindContainer when no running container
-// matches the given project and service. Callers can use errors.Is to
+// matches the given snapshot. Callers can use errors.Is to
 // distinguish "not running" from other lookup failures.
 var ErrContainerNotFound = errors.New("no running container found")
 
-// FindContainer locates a running container by its Compose project and service labels.
+// FindContainer locates the running container a snapshot was taken from.
 // Returns ErrContainerNotFound if nothing matches, or an error if multiple containers match.
-func (c *Client) FindContainer(ctx context.Context, project, service string) (*ContainerInfo, error) {
+func (c *Client) FindContainer(ctx context.Context, id snapshot.Identity) (*ContainerInfo, error) {
 	containers, err := c.DiscoverContainers(ctx)
 	if err != nil {
 		return nil, err
@@ -251,18 +252,18 @@ func (c *Client) FindContainer(ctx context.Context, project, service string) (*C
 
 	var matches []ContainerInfo
 	for _, ctr := range containers {
-		if ctr.Project == project && (ctr.Service == service || ctr.Name == service) {
+		if id.BelongsTo(ctr.Project, ctr.Service, ctr.Name) {
 			matches = append(matches, ctr)
 		}
 	}
 
 	switch len(matches) {
 	case 0:
-		return nil, fmt.Errorf("%w for project=%q service=%q", ErrContainerNotFound, project, service)
+		return nil, fmt.Errorf("%w for project=%q service=%q", ErrContainerNotFound, id.Project, id.Service)
 	case 1:
 		return &matches[0], nil
 	default:
-		return nil, fmt.Errorf("multiple containers match project=%q service=%q — cannot determine restore target", project, service)
+		return nil, fmt.Errorf("multiple containers match project=%q service=%q — cannot determine restore target", id.Project, id.Service)
 	}
 }
 
