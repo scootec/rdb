@@ -103,7 +103,7 @@ With the default `rdb run` deployment:
 | What | When | Purpose |
 |---|---|---|
 | `restic backup` | `RDB_CRON_SCHEDULE` (default 02:00 daily) | Back up volumes and database dumps |
-| `restic forget` | after each successful scheduled backup cycle | Apply the `RESTIC_KEEP_*` retention policy |
+| `restic forget` | after each scheduled backup cycle, even if some containers failed | Apply the `RESTIC_KEEP_*` retention policy |
 | `restic prune` + `restic check` | `RDB_MAINTENANCE_CRON` (default 04:00 Sunday) | Reclaim space from forgotten snapshots and verify repository integrity |
 
 Backup and maintenance never run concurrently — restic maintenance takes exclusive repository locks, so if one job's tick fires while the other is still running, that tick is skipped and logged.
@@ -117,6 +117,12 @@ Notes on how retention is applied:
 - Backups record a stable hostname (`RDB_RESTIC_HOSTNAME`, default `rdb`) so restic's parent-snapshot selection keeps volume backups incremental across container recreations.
 
 `rdb maintenance` runs forget + prune + check once, immediately, regardless of these schedules.
+
+Retention also runs when some containers failed to back up, so one stopped container does not stop cleanup for the others; the run is still reported as failed. The policy counts existing snapshots, not calendar days, so a container that is not being backed up keeps the snapshots the policy already retains. Retention is skipped when the run was cancelled or timed out. A manual `rdb backup` never applies retention.
+
+### Stale locks
+
+A restic process that is killed leaves a lock in the repository. Before each backup, maintenance run and restore, rdb runs `restic unlock`, which removes only locks restic considers stale: older than 30 minutes, or left by a dead process on the same hostname. Recreating the container changes its hostname, so a lock left by the old container can block retention and maintenance for up to 30 minutes. If you are certain nothing else is using the repository, `docker exec rdb restic unlock --remove-all` clears it immediately. Commands that find the repository locked wait up to 2 minutes before failing.
 
 ## Time zone
 
@@ -268,6 +274,7 @@ rdb snapshots    List restic snapshots
 rdb restore      Restore a snapshot (see below)
 rdb maintenance  Run forget + prune + check immediately
 rdb health       Exit non-zero if the last run failed or is overdue (used by the image's HEALTHCHECK)
+rdb help         Show usage
 ```
 
 ## Restoring from backup

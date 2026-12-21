@@ -1,11 +1,79 @@
 package main
 
 import (
+	"bytes"
+	"errors"
+	"os"
+	"os/exec"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/scootec/rdb/internal/restore"
 )
+
+// TestMain lets the test binary stand in for rdb: with RDB_TEST_MAIN set it
+// runs main instead of the tests, so exit codes and output can be checked.
+func TestMain(m *testing.M) {
+	if os.Getenv("RDB_TEST_MAIN") != "" {
+		main()
+		return
+	}
+	os.Exit(m.Run())
+}
+
+func TestCommandsWithoutConfiguration(t *testing.T) {
+	tests := []struct {
+		name       string
+		args       []string
+		wantExit   int
+		wantStdout string // substring; empty means no output
+		wantStderr string
+	}{
+		{"help", []string{"help"}, 0, "Usage: rdb <command>", ""},
+		{"--help", []string{"--help"}, 0, "Usage: rdb <command>", ""},
+		{"-h", []string{"-h"}, 0, "Usage: rdb <command>", ""},
+		{"no command", nil, 1, "", "Usage: rdb <command>"},
+		{"unknown command", []string{"bakcup"}, 1, "", "unknown command: bakcup"},
+		{"known command needs configuration", []string{"health"}, 1, "", "RESTIC_REPOSITORY is required"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], tt.args...)
+			cmd.Env = []string{"RDB_TEST_MAIN=1"}
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+
+			exit := 0
+			var exitErr *exec.ExitError
+			if err := cmd.Run(); errors.As(err, &exitErr) {
+				exit = exitErr.ExitCode()
+			} else if err != nil {
+				t.Fatal(err)
+			}
+
+			if exit != tt.wantExit {
+				t.Errorf("exit code = %d, want %d", exit, tt.wantExit)
+			}
+			checkOutput(t, "stdout", stdout.String(), tt.wantStdout)
+			checkOutput(t, "stderr", stderr.String(), tt.wantStderr)
+			if tt.name == "unknown command" && strings.Contains(stderr.String(), "configuration error") {
+				t.Errorf("stderr = %q, want no configuration error", stderr.String())
+			}
+		})
+	}
+}
+
+func checkOutput(t *testing.T, stream, got, want string) {
+	t.Helper()
+	if want == "" && got != "" {
+		t.Errorf("%s = %q, want nothing", stream, got)
+	}
+	if !strings.Contains(got, want) {
+		t.Errorf("%s = %q, want it to contain %q", stream, got, want)
+	}
+}
 
 func TestParseRestoreArgs(t *testing.T) {
 	tests := []struct {

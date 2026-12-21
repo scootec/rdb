@@ -2,9 +2,11 @@ package restic
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -470,5 +472,120 @@ func TestDumpFailureSurfacesAsReadError(t *testing.T) {
 	}
 	if err := reader.Close(); err == nil {
 		t.Error("Close() error = nil, want the same exit failure")
+	}
+}
+
+// Run with -race: Close and a Read that reaches EOF both wait for the command.
+func TestCmdReaderCloseDuringEOF(t *testing.T) {
+	cmd := exec.Command("sh", "-c", "sleep 0.1; exit 3")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	r := &cmdReader{cmd: cmd, ReadCloser: io.NopCloser(strings.NewReader(""))}
+
+	readErr := make(chan error, 1)
+	go func() {
+		_, err := r.Read(make([]byte, 1))
+		readErr <- err
+	}()
+	closeErr := r.Close()
+
+	// Both must see the command's own failure, not a second Wait's error.
+	for name, err := range map[string]error{"Read": <-readErr, "Close": closeErr} {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 3 {
+			t.Errorf("%s() error = %v, want exit status 3", name, err)
+		}
+	}
+}
+
+// recordArgs installs a restic binary that succeeds, prints an empty JSON list
+// and records each invocation's arguments, one invocation per line.
+func recordArgs(t *testing.T) (invocations func() []string) {
+	t.Helper()
+	dir := t.TempDir()
+	argLog := filepath.Join(dir, "args")
+	script := filepath.Join(dir, "restic")
+	body := fmt.Sprintf("#!/bin/sh\necho \"$*\" >> %q\necho '[]'\n", argLog)
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	orig := resticBinary
+	resticBinary = script
+	t.Cleanup(func() { resticBinary = orig })
+
+	return func() []string {
+		data, err := os.ReadFile(argLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Split(strings.TrimSpace(string(data)), "\n")
+	}
+}
+
+func TestLockingCommandsWaitForLock(t *testing.T) {
+	ctx := context.Background()
+	r := New("")
+	commands := map[string]func() error{
+		"backup": func() error { return r.BackupDir(ctx, "/data", nil) },
+		"backup --json": func() error {
+			_, err := r.BackupFromStdin(ctx, "dump.sql", strings.NewReader(""), nil)
+			return err
+		},
+		"forget --tag":    func() error { return r.Forget(ctx, RetentionPolicy{}) },
+		"forget abc":      func() error { return r.ForgetSnapshot(ctx, "abc") },
+		"tag":             func() error { return r.TagSnapshot(ctx, "abc", []string{"partial"}) },
+		"prune":           func() error { return r.Prune(ctx) },
+		"check":           func() error { return r.Check(ctx) },
+		"snapshots abc":   func() error { _, err := r.SnapshotsByID(ctx, "abc"); return err },
+		"snapshots --tag": func() error { _, err := r.SnapshotsAll(ctx); return err },
+		"restore":         func() error { return r.Restore(ctx, "abc", "/", []string{"/data"}) },
+		"dump": func() error {
+			reader, err := r.Dump(ctx, "abc", "/dump.sql")
+			if err != nil {
+				return err
+			}
+			if _, err := io.Copy(io.Discard, reader); err != nil {
+				return err
+			}
+			return reader.Close()
+		},
+	}
+
+	for prefix, command := range commands {
+		t.Run(prefix, func(t *testing.T) {
+			invocations := recordArgs(t)
+			if err := command(); err != nil {
+				t.Fatal(err)
+			}
+			got := invocations()
+			if len(got) != 1 || !strings.HasPrefix(got[0], prefix) || strings.Count(got[0], "--retry-lock 2m0s") != 1 {
+				t.Errorf("restic invocations = %q, want one %q with --retry-lock 2m0s", got, prefix)
+			}
+			// Restic announces a lock wait on stdout, i.e. inside the dump.
+			if prefix == "dump" && !strings.Contains(got[0], "--quiet") {
+				t.Errorf("restic invocation = %q, want --quiet", got[0])
+			}
+		})
+	}
+}
+
+func TestUnlockRemovesOnlyStaleLocks(t *testing.T) {
+	invocations := recordArgs(t)
+	if err := New("").Unlock(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := invocations(); !reflect.DeepEqual(got, []string{"unlock"}) {
+		t.Errorf("restic invocations = %q, want plain unlock", got)
+	}
+}
+
+func TestInitRepoProbeDoesNotLock(t *testing.T) {
+	invocations := recordArgs(t)
+	if err := New("").InitRepo(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := invocations(); !reflect.DeepEqual(got, []string{"cat config --no-lock"}) {
+		t.Errorf("restic invocations = %q, want a probe without a lock", got)
 	}
 }

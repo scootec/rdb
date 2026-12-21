@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -72,6 +73,19 @@ func newCmd(ctx context.Context, args ...string) *exec.Cmd {
 	return cmd
 }
 
+// lockWait is how long restic waits for a conflicting repository lock before
+// it fails with exit code 11. It covers a short overlap, such as a manual
+// command during a scheduled run; a longer one still fails. The cleanup of a
+// failed dump may run forget and then tag within backup's
+// discardCleanupTimeout (5m), so two full waits must fit in that.
+const lockWait = 2 * time.Minute
+
+// waitForLock makes a restic command that locks the repository wait up to
+// lockWait for the lock.
+func waitForLock(args ...string) []string {
+	return append(args, "--retry-lock", lockWait.String())
+}
+
 // Exit codes restic uses to differentiate failures, introduced in restic 0.17
 // (the Dockerfile pins restic/restic:0.20.0). Older restic versions exit 1 for
 // everything; those land in the "unknown" branch below and are reported with
@@ -117,13 +131,17 @@ var (
 // InitRepo initialises the restic repository if it does not exist yet.
 // It probes with "restic cat config" and branches on restic's exit code:
 // only "repository does not exist" (exit 10) leads to "restic init"; a wrong
-// password (exit 12) fails immediately, and any other failure — transient
-// backend outage, stale lock — is retried with backoff and then reported with
+// password (exit 12) fails immediately, and any other failure, such as a
+// transient backend outage, is retried with backoff and then reported with
 // the probe's own stderr, never masked by a doomed init attempt.
+//
+// The probe passes --no-lock: "cat config" otherwise takes a shared lock, so
+// the exclusive lock of a running or killed prune would fail it, and rdb would
+// not start until that lock was gone.
 func (r *Runner) InitRepo(ctx context.Context) error {
 	backoff := initProbeBackoff
 	for attempt := 1; ; attempt++ {
-		exitCode, stderr, err := r.probe(ctx, "cat", "config")
+		exitCode, stderr, err := r.probe(ctx, "cat", "config", "--no-lock")
 		if err != nil {
 			return err
 		}
@@ -179,7 +197,7 @@ func (r *Runner) probe(ctx context.Context, args ...string) (int, string, error)
 
 // BackupDir runs "restic backup <path>" and tags the snapshot with the given tags.
 func (r *Runner) BackupDir(ctx context.Context, path string, tags []string) error {
-	return r.run(ctx, nil, backupDirArgs(path, r.hostname, tags)...)
+	return r.run(ctx, nil, waitForLock(backupDirArgs(path, r.hostname, tags)...)...)
 }
 
 func backupDirArgs(path, host string, tags []string) []string {
@@ -200,7 +218,7 @@ func backupDirArgs(path, host string, tags []string) []string {
 // empty ID with a nil error means the backup succeeded but the summary could
 // not be parsed.
 func (r *Runner) BackupFromStdin(ctx context.Context, filename string, reader io.Reader, tags []string) (string, error) {
-	out, err := r.runCapture(ctx, reader, backupStdinArgs(filename, r.hostname, tags)...)
+	out, err := r.runCapture(ctx, reader, waitForLock(backupStdinArgs(filename, r.hostname, tags)...)...)
 	snapshotID := parseBackupSummary(out)
 	if err != nil {
 		return snapshotID, err
@@ -253,7 +271,7 @@ func parseBackupSummary(out []byte) string {
 // Only rdb-managed snapshots (tag "rdb") are considered, so foreign snapshots
 // in a shared repository are never touched.
 func (r *Runner) Forget(ctx context.Context, policy RetentionPolicy) error {
-	return r.run(ctx, nil, forgetArgs(policy)...)
+	return r.run(ctx, nil, waitForLock(forgetArgs(policy)...)...)
 }
 
 func forgetArgs(policy RetentionPolicy) []string {
@@ -285,12 +303,12 @@ func forgetArgs(policy RetentionPolicy) []string {
 
 // ForgetSnapshot removes a single snapshot by ID.
 func (r *Runner) ForgetSnapshot(ctx context.Context, snapshotID string) error {
-	return r.run(ctx, nil, "forget", snapshotID)
+	return r.run(ctx, nil, waitForLock("forget", snapshotID)...)
 }
 
 // TagSnapshot adds tags to an existing snapshot.
 func (r *Runner) TagSnapshot(ctx context.Context, snapshotID string, tags []string) error {
-	return r.run(ctx, nil, tagAddArgs(snapshotID, tags)...)
+	return r.run(ctx, nil, waitForLock(tagAddArgs(snapshotID, tags)...)...)
 }
 
 func tagAddArgs(snapshotID string, tags []string) []string {
@@ -301,19 +319,32 @@ func tagAddArgs(snapshotID string, tags []string) []string {
 	return append(args, snapshotID)
 }
 
+// Unlock removes stale repository locks, such as one left by a restic process
+// that was killed; until it is gone forget and prune fail. Restic decides what
+// is stale: a lock older than 30 minutes, or one from this hostname whose
+// process no longer exists. Never pass --remove-all, which would also remove
+// the locks of running processes.
+//
+// To see whether the process exists, restic sends SIGHUP to the PID recorded
+// in the lock. After a container restart that PID may belong to another
+// process, or to a thread of rdb, so rdb must ignore SIGHUP.
+func (r *Runner) Unlock(ctx context.Context) error {
+	return r.run(ctx, nil, "unlock")
+}
+
 // Prune removes unreferenced data from the repository.
 func (r *Runner) Prune(ctx context.Context) error {
-	return r.run(ctx, nil, "prune")
+	return r.run(ctx, nil, waitForLock("prune")...)
 }
 
 // Check verifies repository integrity.
 func (r *Runner) Check(ctx context.Context) error {
-	return r.run(ctx, nil, "check")
+	return r.run(ctx, nil, waitForLock("check")...)
 }
 
 // SnapshotsByID returns snapshot metadata for a specific snapshot ID.
 func (r *Runner) SnapshotsByID(ctx context.Context, id string) ([]Snapshot, error) {
-	out, err := r.runCapture(ctx, nil, "snapshots", id, "--json")
+	out, err := r.runCapture(ctx, nil, waitForLock("snapshots", id, "--json")...)
 	if err != nil {
 		return nil, err
 	}
@@ -327,7 +358,7 @@ func (r *Runner) SnapshotsByID(ctx context.Context, id string) ([]Snapshot, erro
 // SnapshotsAll returns all rdb-managed snapshots, excluding partial-tagged
 // snapshots left behind by failed database dumps.
 func (r *Runner) SnapshotsAll(ctx context.Context) ([]Snapshot, error) {
-	out, err := r.runCapture(ctx, nil, "snapshots", "--tag", snapshot.ManagedTag, "--json")
+	out, err := r.runCapture(ctx, nil, waitForLock("snapshots", "--tag", snapshot.ManagedTag, "--json")...)
 	if err != nil {
 		return nil, err
 	}
@@ -355,7 +386,7 @@ func excludePartial(snaps []Snapshot) []Snapshot {
 // paths that are not in the snapshot are removed and each path ends up
 // exactly as backed up rather than merged with newer files.
 func (r *Runner) Restore(ctx context.Context, snapshotID, target string, includes []string) error {
-	return r.run(ctx, nil, restoreArgs(snapshotID, target, includes)...)
+	return r.run(ctx, nil, waitForLock(restoreArgs(snapshotID, target, includes)...)...)
 }
 
 func restoreArgs(snapshotID, target string, includes []string) []string {
@@ -376,7 +407,9 @@ func restoreArgs(snapshotID, target string, includes []string) []string {
 // If restic exits non-zero, the reader returns an error in place of io.EOF.
 // The caller must close the returned reader.
 func (r *Runner) Dump(ctx context.Context, snapshotID, path string) (io.ReadCloser, error) {
-	args := []string{"dump", snapshotID, path}
+	// While restic waits for a lock it says so on stdout, which would become
+	// the first line of the dump; --quiet suppresses that message.
+	args := waitForLock("dump", snapshotID, path, "--quiet")
 	log.Debug().Strs("args", args).Msg("running restic")
 
 	cmd := newCmd(ctx, args...)
@@ -401,8 +434,8 @@ type cmdReader struct {
 	cmd *exec.Cmd
 	io.ReadCloser
 
-	waited  bool
-	waitErr error
+	waitOnce sync.Once
+	waitErr  error
 }
 
 func (r *cmdReader) Read(p []byte) (int, error) {
@@ -415,12 +448,11 @@ func (r *cmdReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// wait waits for the command once and remembers its result.
+// wait waits for the command once and remembers its result. It is safe for
+// concurrent use: when an import ends early, Close can overlap a Read that
+// reaches EOF on the goroutine still copying the dump.
 func (r *cmdReader) wait() error {
-	if !r.waited {
-		r.waited = true
-		r.waitErr = r.cmd.Wait()
-	}
+	r.waitOnce.Do(func() { r.waitErr = r.cmd.Wait() })
 	return r.waitErr
 }
 
