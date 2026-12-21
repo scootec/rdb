@@ -18,17 +18,19 @@ import (
 // tests can check the order of everything that happens in a restore.
 type fakeDocker struct {
 	*dockertest.Engine
-	target  *docker.ContainerInfo // what FindContainer finds
-	findErr error
+	active    []docker.ActiveContainer
+	activeErr error
+	target    *docker.ContainerInfo // what FindContainer finds
 
 	importErr error
 	imported  string
 }
 
+func (f *fakeDocker) ActiveContainers(context.Context) ([]docker.ActiveContainer, error) {
+	return f.active, f.activeErr
+}
+
 func (f *fakeDocker) FindContainer(context.Context, snapshot.Identity) (*docker.ContainerInfo, error) {
-	if f.findErr != nil {
-		return nil, f.findErr
-	}
 	if f.target == nil {
 		return nil, docker.ErrContainerNotFound
 	}

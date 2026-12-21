@@ -50,7 +50,7 @@ func (d *dumpOutcome) result() (complete bool, err error) {
 func (o *Orchestrator) dumpDatabase(ctx context.Context, ctr docker.ContainerInfo, kind snapshot.Kind) error {
 	cmd, extraEnv, err := dbcmd.DumpCmd(ctr.Env, string(kind))
 	if err != nil {
-		return err
+		return fmt.Errorf("database dump (%s/%s): %w", ctr.Name, kind, err)
 	}
 
 	log.Info().

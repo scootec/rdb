@@ -55,6 +55,10 @@ rdb initialises the repository on first run, backs up on the configured schedule
 | `rdb.post-backup` | shell command | Run this command inside the container after backing it up |
 | `rdb.post-backup.timeout` | Go duration | Time limit for the post-backup script (default `15m`) |
 
+Boolean labels accept `true`/`false`, `yes`/`no`, `on`/`off` and `1`/`0`. Include and exclude paths are case-sensitive; a trailing slash is ignored. To leave a container out on purpose, set its backup labels to `false`.
+
+Mistakes fail the container's backup instead of being ignored: an unknown `rdb.*` label, an unrecognised boolean, labels that enable nothing, an `rdb.volumes.include` entry where nothing is mounted, or `rdb.volumes` with no mount left to back up. Whatever is validly configured is still backed up. `rdb status` shows these problems without running a backup.
+
 ## Environment variables
 
 | Variable | Default | Description |
@@ -146,13 +150,13 @@ Three guards keep the scheduler predictable under long or hung runs:
 
 - **No overlap.** A run that outlasts its schedule interval (large volume, slow remote, restic waiting on a lock) never overlaps the next tick — the tick is skipped and logged instead. This applies both to a job overlapping itself and to backup vs. maintenance.
 - **Run timeout.** Each scheduled backup run is bounded by `RDB_BACKUP_TIMEOUT` (default `2h`), and each maintenance run by `RDB_MAINTENANCE_TIMEOUT` (default `12h`). When it expires the run's context is cancelled: hung database dumps are unblocked by closing the Docker connection, restic receives SIGINT (so it releases its repository locks) and is killed if it ignores it. A snapshot committed from a dump that was cut off mid-stream is deleted, or tagged `partial` if deletion fails, exactly as for any other failed dump. Without a timeout, a dump hung on a locked table plus overlap protection would silently stop all future backups.
-- **Graceful shutdown.** On SIGTERM/SIGINT (e.g. `docker compose down` or an image upgrade) the scheduler stops firing new ticks and waits up to `RDB_SHUTDOWN_TIMEOUT` (default `5m`) for an in-flight run to finish, so restic is not killed mid-backup. If the run is still going after the grace period — or a second signal arrives — it is aborted as above and rdb exits. Give the container a `stop_grace_period` slightly larger than `RDB_SHUTDOWN_TIMEOUT`, otherwise Docker sends SIGKILL first:
+- **Graceful shutdown.** On SIGTERM/SIGINT (e.g. `docker compose down` or an image upgrade) the scheduler stops firing new ticks and waits up to `RDB_SHUTDOWN_TIMEOUT` (default `5m`) for an in-flight run to finish, so restic is not killed mid-backup. If the run is still going after the grace period — or a second signal arrives — it is aborted as above and rdb exits. An aborted run gets up to 2½ minutes to clean up, which includes starting a container again that was stopped for its volume backup. Give the container a `stop_grace_period` that covers both, about 3 minutes more than `RDB_SHUTDOWN_TIMEOUT`, otherwise Docker sends SIGKILL first and can leave that container down. Docker only waits this long when a run is in progress:
 
 ```yaml
 services:
   rdb:
     image: ghcr.io/scootec/rdb:latest
-    stop_grace_period: 5m30s
+    stop_grace_period: 8m
 ```
 
 ## Health monitoring
@@ -160,6 +164,8 @@ services:
 Backup systems fail silently: a crashed scheduler or a misconfigured credential produces no output at all. rdb offers two independent signals, and success is reported as explicitly as failure — "no news" is distinguishable from "notifier is broken".
 
 A backup run also counts as failed when it would otherwise back up less than you expect: when no containers with rdb labels are found at all (wrong Docker socket, labels lost when a stack was recreated), or when a labelled container is not running (exited, restarting, paused) and so could not be backed up. Remove a retired container (`docker rm`) rather than leaving it stopped, or its labels keep failing the run. Containers created by `docker compose run` are ignored.
+
+The error starts with the number of containers that failed, followed by each one's cause, shortened to about 3000 characters. The log has the full errors. A container that could not be started again after its volume backup also fails the run.
 
 ### Webhook pings (healthchecks.io compatible)
 
@@ -250,7 +256,8 @@ How the scripts behave:
 - **Ordering.** The pre-backup script runs before everything else for that container —
   before database dumps and volume backups, and before `rdb.volumes.stop-during-backup`
   stops it. Database dumps run before the volume backup, so a container that is stopped
-  for its volume backup is dumped while it is still up. The post-backup script runs after
+  for its volume backup is dumped while it is still up. A failed dump or volume does
+  not keep the container's other backups from running. The post-backup script runs after
   all of the container's backups (and after a stopped container has been restarted).
 - **Failure.** A pre-backup script that exits non-zero **fails the container's backup and
   skips it** — backing up a stale export would silently masquerade as a good backup. A
@@ -345,17 +352,24 @@ Snapshots taken with older rdb versions (before clean/drop statements were added
 
 ### Volume restore safety
 
-Before restoring a volume, rdb checks whether the container that owns the volume is still running (located via the snapshot's project/service tags). Restoring under a running application or database corrupts data, so a restore against a running container is refused unless you pass one of:
+Restoring under a running application or database corrupts data. Before restoring a volume, rdb looks for every running, paused or restarting container that mounts it, or a path overlapping it, whatever its labels. If there are any, the restore is refused and names them, unless you pass one of:
 
 ```sh
-# Stop the container, restore, then restart it
+# Stop all of those containers, restore, then start them again
 docker exec rdb rdb restore <volume-snapshot-id> --stop
 
-# Restore anyway while the container keeps running (dangerous)
+# Restore anyway while they keep running (dangerous)
 docker exec rdb rdb restore <volume-snapshot-id> --force
 ```
 
-If the owning container simply isn't running (the normal disaster-recovery case), the restore proceeds without any flags. `--force` also bypasses failures to determine the container's state (for example when multiple containers match the snapshot's tags).
+If no running container uses the volume (the normal disaster-recovery case), the restore proceeds without any flags. With `--stop`:
+
+- If one container cannot be stopped, those already stopped are started again and nothing is restored.
+- A container that cannot be started again makes the command fail, even if the restore itself succeeded.
+- A paused container is running, not paused, afterwards.
+- Containers started with `--rm` are refused, because Docker deletes them when they stop.
+
+Read-only mounts do not count, nor do mounts of the whole host or of all Docker volumes, as used by management tools. rdb never counts itself. `--force` also proceeds when Docker cannot be asked which containers are running.
 
 ### Dump to file
 

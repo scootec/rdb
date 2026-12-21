@@ -28,9 +28,8 @@ type scriptCall struct {
 // that happens in a run.
 type fakeDocker struct {
 	*dockertest.Engine
-	containers  []docker.ContainerInfo
-	idle        []docker.IdleContainer
-	discoverErr error
+	inventory    docker.Inventory
+	inventoryErr error
 
 	failScript string
 	scripts    []scriptCall
@@ -39,12 +38,8 @@ type fakeDocker struct {
 	execErr error     // a dump that cannot be started
 }
 
-func (f *fakeDocker) DiscoverContainers(context.Context) ([]docker.ContainerInfo, error) {
-	return f.containers, f.discoverErr
-}
-
-func (f *fakeDocker) DiscoverIdleContainers(context.Context) ([]docker.IdleContainer, error) {
-	return f.idle, f.discoverErr
+func (f *fakeDocker) Inventory(context.Context) (docker.Inventory, error) {
+	return f.inventory, f.inventoryErr
 }
 
 func (f *fakeDocker) ExecCommand(ctx context.Context, id string, cmd []string) error {
@@ -148,7 +143,7 @@ func newHost(containers ...docker.ContainerInfo) (*fakeDocker, *fakeRestic) {
 }
 
 func newHostWithState(state map[string]*dockertest.Container, containers ...docker.ContainerInfo) (*fakeDocker, *fakeRestic) {
-	dc := &fakeDocker{Engine: dockertest.New(state), containers: containers}
+	dc := &fakeDocker{Engine: dockertest.New(state), inventory: docker.Inventory{Running: containers}}
 	return dc, &fakeRestic{record: dc.Record, snapshotID: "abc123"}
 }
 

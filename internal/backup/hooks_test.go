@@ -12,13 +12,15 @@ import (
 
 func containerWithScripts(pre, post string) docker.ContainerInfo {
 	return docker.ContainerInfo{
-		ID:                "app",
-		Name:              "app",
-		MySQLEnabled:      true,
-		PreBackupCmd:      pre,
-		PreBackupTimeout:  time.Minute,
-		PostBackupCmd:     post,
-		PostBackupTimeout: time.Minute,
+		ID:   "app",
+		Name: "app",
+		BackupConfig: docker.BackupConfig{
+			MySQLEnabled:      true,
+			PreBackupCmd:      pre,
+			PreBackupTimeout:  time.Minute,
+			PostBackupCmd:     post,
+			PostBackupTimeout: time.Minute,
+		},
 	}
 }
 

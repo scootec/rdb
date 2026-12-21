@@ -16,14 +16,17 @@ import (
 type Options struct {
 	SnapshotID string
 	OutputPath string // non-empty = dump SQL to file instead of importing
-	Force      bool   // volume restore: proceed even if the owning container is running
-	Stop       bool   // volume restore: stop the owning container, restore, then restart it
+	Force      bool   // volume restore: proceed even if running containers use the volume
+	Stop       bool   // volume restore: stop the containers that use the volume, restore, then restart them
 }
 
 // Docker is what restores need from the Docker Engine. Production uses
 // *docker.Client.
 type Docker interface {
 	quiesce.Engine
+	// ActiveContainers lists every container that is running, paused or
+	// restarting, most recently created first.
+	ActiveContainers(ctx context.Context) ([]docker.ActiveContainer, error)
 	// FindContainer returns docker.ErrContainerNotFound if no running
 	// container matches.
 	FindContainer(ctx context.Context, id snapshot.Identity) (*docker.ContainerInfo, error)
@@ -77,7 +80,7 @@ func (r *Restorer) Restore(ctx context.Context, opts Options) error {
 		log.Info().
 			Str("snapshot", snap.ShortID).
 			Msg("restoring volume snapshot")
-		return r.restoreVolume(ctx, snap, id, opts)
+		return r.restoreVolume(ctx, snap, opts)
 	}
 
 	return fmt.Errorf("snapshot %s has no recognized rdb type tags", snap.ShortID)

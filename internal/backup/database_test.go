@@ -10,7 +10,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/scootec/rdb/internal/config"
 	"github.com/scootec/rdb/internal/docker"
 	"github.com/scootec/rdb/internal/restic"
 )
@@ -18,7 +17,7 @@ import (
 func testContainer(kind string) docker.ContainerInfo {
 	return docker.ContainerInfo{
 		ID: "db", Name: "myapp-db-1", Project: "myapp", Service: "db",
-		PostgresEnabled: kind == "postgres", MySQLEnabled: kind == "mysql",
+		BackupConfig: docker.BackupConfig{PostgresEnabled: kind == "postgres", MySQLEnabled: kind == "mysql"},
 	}
 }
 
@@ -43,19 +42,8 @@ func TestDumpSuccess(t *testing.T) {
 func TestDumpThatCannotStart(t *testing.T) {
 	dc, rc := newHost(testContainer("postgres"))
 	dc.execErr = errors.New("exec create: container is paused")
-	checkError(t, dumpError(t, dc, rc), "myapp-db-1", "container is paused")
+	checkError(t, run(context.Background(), dc, rc), "myapp-db-1", "container is paused")
 	checkEvents(t, dc)
-}
-
-// dumpError runs a backup and returns the error of its single container.
-func dumpError(t *testing.T, dc Docker, rc Restic) error {
-	t.Helper()
-	orch := New(&config.Config{}, dc, rc)
-	containers, err := dc.DiscoverContainers(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return orch.backupContainer(context.Background(), containers[0])
 }
 
 var errDump = errors.New("exec command exited with code 2: mysqldump: Got error: 1146")
@@ -124,7 +112,7 @@ func TestDumpFailures(t *testing.T) {
 			rc := &tt.rc
 			rc.record = dc.Record
 
-			err := dumpError(t, dc, rc)
+			err := run(context.Background(), dc, rc)
 			checkError(t, err, tt.want...)
 			if tt.dumpErr != nil && !errors.Is(err, tt.dumpErr) {
 				t.Errorf("error %q does not wrap the dump's error", err)
@@ -187,7 +175,7 @@ func TestDumpWithRealRunner(t *testing.T) {
 
 			dc, _ := newHost(testContainer("mysql"))
 			dc.dump = tt.dump
-			checkError(t, dumpError(t, dc, restic.New("")), tt.want...)
+			checkError(t, run(context.Background(), dc, restic.New("")), tt.want...)
 			log, readErr := os.ReadFile(calls)
 			if readErr != nil {
 				t.Fatal(readErr)

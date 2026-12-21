@@ -17,8 +17,7 @@ import (
 // *docker.Client.
 type Docker interface {
 	quiesce.Engine
-	DiscoverContainers(ctx context.Context) ([]docker.ContainerInfo, error)
-	DiscoverIdleContainers(ctx context.Context) ([]docker.IdleContainer, error)
+	Inventory(ctx context.Context) (docker.Inventory, error)
 	ExecCommand(ctx context.Context, containerID string, cmd []string) error
 	// ExecDump's reader must return an error in place of io.EOF when the
 	// command failed or its exit code is unknown.
@@ -46,32 +45,47 @@ func New(cfg *config.Config, dc Docker, rc Restic) *Orchestrator {
 	return &Orchestrator{cfg: cfg, dc: dc, rc: rc}
 }
 
-// Run discovers containers and backs them up.
+// Run discovers containers and backs them up. Its error has one part for each
+// container that was not backed up, or not completely.
 func (o *Orchestrator) Run(ctx context.Context) error {
-	containers, err := o.dc.DiscoverContainers(ctx)
+	inv, err := o.dc.Inventory(ctx)
 	if err != nil {
 		return fmt.Errorf("discovering containers: %w", err)
 	}
-
-	idle, err := o.dc.DiscoverIdleContainers(ctx)
-	if err != nil {
-		return fmt.Errorf("discovering containers: %w", err)
+	if len(inv.Running) == 0 && len(inv.Idle) == 0 {
+		// Wrong Docker socket, labels lost on recreation, or stack down.
+		return errNoContainers
 	}
 
-	errs := discoveryErrors(len(containers), idle)
-	for _, err := range errs {
+	// A target that is not running silently would not be backed up. It
+	// counts as a failed backup so the run — and health checks — show it.
+	var errs runError
+	for _, ctr := range inv.Idle {
+		if ctr.OptedOut {
+			continue
+		}
+		err := fmt.Errorf("container %s has rdb labels but is %s — it was not backed up (start it, or remove the container if it is retired)", ctr.Name, ctr.State)
 		log.Error().Err(err).Msg("backup target not available")
-	}
-	if len(containers) == 0 {
-		return errors.Join(errs...)
+		errs = append(errs, err)
 	}
 
-	log.Info().Int("count", len(containers)).Msg("discovered containers for backup")
+	var targets []docker.ContainerInfo
+	for _, ctr := range inv.Running {
+		if ctr.OptedOut {
+			log.Debug().Str("container", ctr.Name).Msg("backups are switched off by the container's labels, skipping")
+			continue
+		}
+		targets = append(targets, ctr)
+	}
+	log.Info().Int("count", len(targets)).Msg("discovered containers for backup")
 
-	for _, ctr := range containers {
+	for i, ctr := range targets {
 		if err := ctx.Err(); err != nil {
 			log.Warn().Err(err).Msg("backup run cancelled, skipping remaining containers")
-			return fmt.Errorf("backup run cancelled: %w", err)
+			for _, skipped := range targets[i:] {
+				errs = append(errs, fmt.Errorf("container %s was not backed up, the run was cancelled: %w", skipped.Name, err))
+			}
+			break
 		}
 		if err := o.backupContainer(ctx, ctr); err != nil {
 			log.Error().Err(err).Str("container", ctr.Name).Msg("backup failed")
@@ -80,49 +94,35 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	}
 
 	if len(errs) > 0 {
-		return fmt.Errorf("%d container backup(s) failed", len(errs))
+		return errs
 	}
 	return nil
 }
 
-// discoveryErrors reports backup targets that silently would not be backed
-// up: no labelled containers at all (wrong Docker socket, labels lost on
-// recreation, stack down), or labelled containers that are not running. Each
-// counts as a failed backup so the run — and health checks — show it.
-func discoveryErrors(running int, idle []docker.IdleContainer) []error {
-	var errs []error
-	if running == 0 && len(idle) == 0 {
-		errs = append(errs, fmt.Errorf("no containers with rdb labels found — nothing was backed up"))
-	}
-	for _, ctr := range idle {
-		errs = append(errs, fmt.Errorf("container %s has rdb labels but is %s — it was not backed up (start it, or remove the container if it is retired)", ctr.Name, ctr.State))
-	}
-	return errs
-}
+var errNoContainers = errors.New("no containers with rdb labels found — nothing was backed up")
 
-// Status prints discovered containers and their backup configuration.
+// Status prints discovered containers, their backup configuration, and the
+// problems that will make their backup fail.
 func (o *Orchestrator) Status(ctx context.Context) error {
-	containers, err := o.dc.DiscoverContainers(ctx)
+	inv, err := o.dc.Inventory(ctx)
 	if err != nil {
 		return fmt.Errorf("discovering containers: %w", err)
 	}
 
-	idle, err := o.dc.DiscoverIdleContainers(ctx)
-	if err != nil {
-		return fmt.Errorf("discovering containers: %w", err)
-	}
-
-	if len(containers) == 0 && len(idle) == 0 {
+	if len(inv.Running) == 0 && len(inv.Idle) == 0 {
 		log.Info().Msg("no containers with rdb labels found")
 		return nil
 	}
 
-	for _, ctr := range idle {
+	for _, ctr := range inv.Idle {
+		if ctr.OptedOut {
+			continue
+		}
 		log.Warn().Str("container", ctr.Name).Str("state", ctr.State).
 			Msg("container has rdb labels but is not running — it will not be backed up")
 	}
 
-	for _, ctr := range containers {
+	for _, ctr := range inv.Running {
 		log.Info().
 			Str("container", ctr.Name).
 			Str("project", ctr.Project).
@@ -134,8 +134,25 @@ func (o *Orchestrator) Status(ctx context.Context) error {
 			Bool("pre-backup", ctr.PreBackupCmd != "").
 			Bool("post-backup", ctr.PostBackupCmd != "").
 			Msg("container")
+
+		problems := labelErrors(ctr)
+		if ctr.VolumesEnabled {
+			problems = append(problems, o.planVolumes(ctr).problems...)
+		}
+		for _, err := range problems {
+			log.Warn().Err(err).Str("container", ctr.Name).Msg("backup of this container will fail")
+		}
 	}
 	return nil
+}
+
+// labelErrors returns the mistakes in the container's labels as errors.
+func labelErrors(ctr docker.ContainerInfo) []error {
+	var errs []error
+	for _, problem := range ctr.LabelProblems {
+		errs = append(errs, fmt.Errorf("container %s: %s", ctr.Name, problem))
+	}
+	return errs
 }
 
 // backupContainer backs up a single container, wrapped in its pre/post-backup
@@ -150,20 +167,22 @@ func (o *Orchestrator) Status(ctx context.Context) error {
 //     run's cancellation (bounded by its own timeout), matching how stopped
 //     containers are restarted after a cancelled volume backup.
 //   - A failing script marks the container's backup as failed.
+//
+// A mistake in the labels fails the container's backup as well, but what they
+// validly ask for is still backed up.
 func (o *Orchestrator) backupContainer(ctx context.Context, ctr docker.ContainerInfo) error {
 	log.Info().Str("container", ctr.Name).Msg("backing up container")
 
-	var errs []error
-	if ctr.PreBackupCmd != "" {
-		if err := o.runScript(ctx, ctr, "pre-backup", ctr.PreBackupCmd, ctr.PreBackupTimeout); err != nil {
-			errs = append(errs, err)
-		}
-	}
+	errs := labelErrors(ctr)
 
-	if len(errs) == 0 {
-		if err := o.backupData(ctx, ctr); err != nil {
-			errs = append(errs, err)
-		}
+	var preErr error
+	if ctr.PreBackupCmd != "" {
+		preErr = o.runScript(ctx, ctr, "pre-backup", ctr.PreBackupCmd, ctr.PreBackupTimeout)
+	}
+	if preErr != nil {
+		errs = append(errs, preErr)
+	} else {
+		errs = append(errs, o.backupData(ctx, ctr)...)
 	}
 
 	if ctr.PostBackupCmd != "" {
@@ -176,11 +195,14 @@ func (o *Orchestrator) backupContainer(ctx context.Context, ctr docker.Container
 }
 
 // backupData runs a container's enabled database dumps, then its volume
-// backup, stopping at the first failure. Dumps go first because they need
-// the database up and accepting connections, while the volume backup may
-// stop and restart the container (rdb.volumes.stop-during-backup) — a dump
-// started right after that restart would race the database's startup.
-func (o *Orchestrator) backupData(ctx context.Context, ctr docker.ContainerInfo) error {
+// backup. Dumps go first because they need the database up and accepting
+// connections, while the volume backup may stop and restart the container
+// (rdb.volumes.stop-during-backup) — a dump started right after that restart
+// would race the database's startup.
+//
+// They are independent, so a failure does not keep the others from running;
+// only cancellation does.
+func (o *Orchestrator) backupData(ctx context.Context, ctr docker.ContainerInfo) []error {
 	dbs := []struct {
 		enabled bool
 		kind    snapshot.Kind
@@ -189,17 +211,26 @@ func (o *Orchestrator) backupData(ctx context.Context, ctr docker.ContainerInfo)
 		{ctr.MySQLEnabled, snapshot.MySQL},
 		{ctr.MariaDBEnabled, snapshot.MariaDB},
 	}
+	var errs []error
 	for _, db := range dbs {
 		if !db.enabled {
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return append(errs, fmt.Errorf("skipped the %s dump of container %s: %w", db.kind, ctr.Name, err))
+		}
 		if err := o.dumpDatabase(ctx, ctr, db.kind); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
 
 	if ctr.VolumesEnabled {
-		return o.backupVolumes(ctx, ctr)
+		if err := ctx.Err(); err != nil {
+			return append(errs, fmt.Errorf("skipped the volumes of container %s: %w", ctr.Name, err))
+		}
+		if err := o.backupVolumes(ctx, ctr); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	return nil
+	return errs
 }
