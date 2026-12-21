@@ -183,47 +183,6 @@ func (c *Client) parseContainer(ctx context.Context, id string, labels map[strin
 	return info, nil
 }
 
-// ExecDumpReader is returned by ExecDump and provides access to stdout and
-// stderr of the executed command.
-type ExecDumpReader struct {
-	*execReader
-}
-
-// ExecID returns the Docker exec ID for inspecting exit codes.
-func (r *ExecDumpReader) ExecID() string {
-	return r.execID
-}
-
-// ExecDump runs a command inside the target container and returns a reader for
-// its stdout. Stderr is captured and available via the Stderr method after the
-// reader is closed. The caller is responsible for closing the returned reader.
-// Cancelling ctx closes the underlying connection and unblocks pending reads.
-func (c *Client) ExecDump(ctx context.Context, containerID string, cmd []string, extraEnv []string) (*ExecDumpReader, int, error) {
-	execConfig := client.ExecCreateOptions{
-		Cmd:          cmd,
-		Env:          extraEnv,
-		AttachStdout: true,
-		AttachStderr: true,
-	}
-
-	execID, err := c.cli.ExecCreate(ctx, containerID, execConfig)
-	if err != nil {
-		return nil, -1, fmt.Errorf("exec create: %w", err)
-	}
-
-	resp, err := c.cli.ExecAttach(ctx, execID.ID, client.ExecAttachOptions{})
-	if err != nil {
-		return nil, -1, fmt.Errorf("exec attach: %w", err)
-	}
-
-	return &ExecDumpReader{&execReader{
-		cli:    c.cli,
-		execID: execID.ID,
-		conn:   resp.HijackedResponse,
-		ctx:    ctx,
-	}}, 0, nil
-}
-
 // StopContainer stops the given container.
 func (c *Client) StopContainer(ctx context.Context, containerID string) error {
 	timeout := 30

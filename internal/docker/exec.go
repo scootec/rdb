@@ -3,6 +3,7 @@ package docker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -13,136 +14,251 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-// execReader wraps a hijacked Docker exec connection and demultiplexes the
-// Docker stream protocol into plain stdout bytes. When ctx is cancelled the
-// hijacked connection is closed, which unblocks any in-flight Read.
-type execReader struct {
-	cli    *client.Client
-	execID string
-	conn   client.HijackedResponse
-	ctx    context.Context
+// execSession is one command running inside a container, attached to over a
+// hijacked connection. ExecDump, ExecImport and ExecCommand are all built on
+// it: start the session, demux until the output ends, look up the exit code.
+type execSession struct {
+	cli  *client.Client
+	ctx  context.Context
+	id   string
+	conn client.HijackedResponse
 
-	// pr/pw are the demuxed pipe ends
-	pr *io.PipeReader
-	pw *io.PipeWriter
-
-	stderr    bytes.Buffer
-	started   bool
-	done      chan struct{}
+	// stderr is written by demux and must only be read after it returned.
+	stderr    *boundedBuffer
 	stopWatch func() bool
 }
 
-func (r *execReader) start() {
-	r.pr, r.pw = io.Pipe()
-	r.done = make(chan struct{})
-	if r.ctx != nil {
-		// Reads on the hijacked connection do not honour context on their
-		// own: closing the connection is the only way to unblock them. The
-		// pipe is failed with the context's error first so readers see
-		// context.Canceled/DeadlineExceeded rather than a network error.
-		r.stopWatch = context.AfterFunc(r.ctx, func() {
-			r.pw.CloseWithError(r.ctx.Err())
-			r.conn.Close()
-		})
-	}
-	go func() {
-		defer close(r.done)
-		_, err := stdcopy.StdCopy(r.pw, &r.stderr, r.conn.Reader)
-		r.pw.CloseWithError(err)
-	}()
-	r.started = true
-}
+// startExec creates an exec with the given options and attaches to it. The
+// caller must close the returned session.
+func (c *Client) startExec(ctx context.Context, containerID string, opts client.ExecCreateOptions) (*execSession, error) {
+	opts.AttachStdout = true
+	opts.AttachStderr = true
 
-func (r *execReader) Read(p []byte) (int, error) {
-	if !r.started {
-		r.start()
-	}
-	return r.pr.Read(p)
-}
-
-// Stderr returns the captured stderr output. Only valid after Close.
-func (r *execReader) Stderr() string {
-	return r.stderr.String()
-}
-
-func (r *execReader) Close() error {
-	if !r.started {
-		r.start()
-	}
-	if r.stopWatch != nil {
-		r.stopWatch()
-	}
-	// Drain and close
-	r.pr.Close()
-	r.conn.Close()
-	<-r.done
-	return nil
-}
-
-// ExecImport runs a command inside the target container and streams stdin into it.
-// This is the inverse of ExecDump — used to pipe data (e.g. SQL dumps) into a container.
-func (c *Client) ExecImport(ctx context.Context, containerID string, cmd []string, extraEnv []string, stdin io.Reader) error {
-	execConfig := client.ExecCreateOptions{
-		Cmd:          cmd,
-		Env:          extraEnv,
-		AttachStdin:  true,
-		AttachStdout: true,
-		AttachStderr: true,
-	}
-
-	execID, err := c.cli.ExecCreate(ctx, containerID, execConfig)
+	created, err := c.cli.ExecCreate(ctx, containerID, opts)
 	if err != nil {
-		return fmt.Errorf("exec create: %w", err)
+		return nil, fmt.Errorf("exec create: %w", err)
 	}
 
-	resp, err := c.cli.ExecAttach(ctx, execID.ID, client.ExecAttachOptions{})
+	resp, err := c.cli.ExecAttach(ctx, created.ID, client.ExecAttachOptions{})
 	if err != nil {
-		return fmt.Errorf("exec attach: %w", err)
+		return nil, fmt.Errorf("exec attach: %w", err)
 	}
-	defer resp.Close()
 
+	s := &execSession{
+		cli:    c.cli,
+		ctx:    ctx,
+		id:     created.ID,
+		conn:   resp.HijackedResponse,
+		stderr: newBoundedBuffer(execOutputLimit),
+	}
 	// I/O on the hijacked connection does not honour context on its own:
-	// closing the connection is the only way to unblock the copies below.
-	stopWatch := context.AfterFunc(ctx, func() { resp.Close() })
-	defer stopWatch()
+	// closing the connection is the only way to unblock it.
+	s.stopWatch = context.AfterFunc(ctx, s.conn.Close)
+	return s, nil
+}
 
-	// Stream stdin into the exec process
-	errCh := make(chan error, 1)
-	go func() {
-		_, copyErr := io.Copy(resp.Conn, stdin)
-		_ = resp.CloseWrite()
-		errCh <- copyErr
-	}()
+func (s *execSession) close() {
+	s.stopWatch()
+	s.conn.Close()
+}
 
-	// Demux stdout/stderr, keeping a bounded copy of each: stderr is
-	// surfaced when the command fails, stdout is logged at debug level.
-	stdout := newBoundedBuffer(execOutputLimit)
-	stderr := newBoundedBuffer(execOutputLimit)
-	if _, demuxErr := stdcopy.StdCopy(stdout, stderr, resp.Reader); demuxErr != nil {
-		log.Debug().Err(demuxErr).Msg("demuxing exec output")
-	}
+// demux copies the command's stdout to w and captures its stderr until the
+// output stream ends. A nil error means the stream ended by itself rather
+// than being cut off by an I/O error or by cancellation.
+func (s *execSession) demux(w io.Writer) error {
+	_, err := stdcopy.StdCopy(w, s.stderr, s.conn.Reader)
+	return err
+}
 
-	copyErr := <-errCh
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return fmt.Errorf("exec import cancelled: %w", ctxErr)
-	}
-	if copyErr != nil {
-		return fmt.Errorf("writing stdin to exec: %w", copyErr)
-	}
-
-	if stdout.Len() > 0 {
-		log.Debug().Str("stdout", stdout.String()).Msg("import command output")
-	}
-
-	exitCode, err := c.ExecExitCode(ctx, execID.ID)
+// exitError returns nil if the command exited 0, and otherwise an error with
+// its exit code and stderr, or saying why the exit code is unknown. Only
+// valid after demux.
+func (s *execSession) exitError(ctx context.Context) error {
+	exitCode, err := waitExecExit(ctx, func(ctx context.Context) (bool, int, error) {
+		inspect, err := s.cli.ExecInspect(ctx, s.id, client.ExecInspectOptions{})
+		if err != nil {
+			return false, -1, fmt.Errorf("exec inspect: %w", err)
+		}
+		return inspect.Running, inspect.ExitCode, nil
+	})
 	if err != nil {
 		return err
 	}
 	if exitCode != 0 {
-		if msg := strings.TrimSpace(stderr.String()); msg != "" {
-			return fmt.Errorf("exec command exited with code %d: %s", exitCode, msg)
+		return s.withStderr(fmt.Errorf("exec command exited with code %d", exitCode))
+	}
+	return nil
+}
+
+// withStderr appends the captured stderr, if any, to err. Only valid after
+// demux.
+func (s *execSession) withStderr(err error) error {
+	if msg := strings.TrimSpace(s.stderr.String()); msg != "" {
+		return fmt.Errorf("%w: %s", err, msg)
+	}
+	return err
+}
+
+// finish waits for the command to end, logs its stdout at debug level and
+// returns an error if it failed or was cancelled. name describes the exec in
+// messages.
+func (s *execSession) finish(name string) error {
+	stdout := newBoundedBuffer(execOutputLimit)
+	// A broken stream is not a verdict on the command: its exit code is.
+	if err := s.demux(stdout); err != nil {
+		log.Debug().Err(err).Msg("demuxing exec output")
+	}
+	if ctxErr := s.ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("%s cancelled: %w", name, ctxErr)
+	}
+	if stdout.Len() > 0 {
+		log.Debug().Str("stdout", stdout.String()).Msg(name + " output")
+	}
+	return s.exitError(s.ctx)
+}
+
+// dumpReader streams the stdout of a session. A goroutine demuxes into the
+// pipe and ends it with the command's result, so stderr and the exit code
+// never leave that goroutine except as the error Read returns.
+type dumpReader struct {
+	session      *execSession
+	stdout       *io.PipeReader
+	cancelLookup context.CancelFunc
+	done         chan struct{}
+}
+
+// ExecDump runs a command inside the target container and returns a reader for
+// its stdout. If the command exits non-zero, or its exit code cannot be
+// determined, the reader returns an error (including the command's stderr) in
+// place of io.EOF: a stream that ends in io.EOF is complete.
+//
+// Cancelling ctx while output is still streaming unblocks pending reads,
+// which fail with the context's error. Once the output has ended by itself
+// cancellation no longer matters: the exit code is still looked up, for at
+// most execExitWait, so a complete dump is not failed by a late timeout.
+//
+// The caller must close the returned reader. Closing it early abandons the
+// command's output and the exit code lookup.
+func (c *Client) ExecDump(ctx context.Context, containerID string, cmd []string, extraEnv []string) (io.ReadCloser, error) {
+	session, err := c.startExec(ctx, containerID, client.ExecCreateOptions{Cmd: cmd, Env: extraEnv})
+	if err != nil {
+		return nil, err
+	}
+
+	// Detached from ctx, but still cancelled by Close.
+	lookupCtx, cancelLookup := context.WithCancel(context.WithoutCancel(ctx))
+	pr, pw := io.Pipe()
+	r := &dumpReader{session: session, stdout: pr, cancelLookup: cancelLookup, done: make(chan struct{})}
+	go func() {
+		defer close(r.done)
+		pw.CloseWithError(session.dump(lookupCtx, pw)) // nil becomes io.EOF
+	}()
+	return r, nil
+}
+
+// dump copies the command's stdout to w and returns nil only if all of it was
+// copied and the command exited 0.
+func (s *execSession) dump(lookupCtx context.Context, w io.Writer) error {
+	if err := s.demux(w); err != nil {
+		if ctxErr := s.ctx.Err(); ctxErr != nil {
+			err = fmt.Errorf("exec dump cancelled: %w", ctxErr)
+		} else {
+			err = fmt.Errorf("reading exec output: %w", err)
 		}
-		return fmt.Errorf("exec command exited with code %d", exitCode)
+		return s.withStderr(err)
+	}
+	return s.exitError(lookupCtx)
+}
+
+func (r *dumpReader) Read(p []byte) (int, error) {
+	return r.stdout.Read(p)
+}
+
+func (r *dumpReader) Close() error {
+	r.stdout.Close()
+	r.cancelLookup()
+	r.session.close()
+	<-r.done
+	return nil
+}
+
+// stdinSettleWait is how long ExecImport waits, once the command is gone, for
+// the stdin copy to notice; a variable so tests can shrink it.
+var stdinSettleWait = time.Second
+
+// stdinCopy is the outcome of copying stdin into an exec. The two sides are
+// kept apart because they mean different things: a write fails when the
+// command has gone, a read fails when the input itself is incomplete.
+type stdinCopy struct {
+	readErr  error
+	writeErr error
+}
+
+// readErrRecorder remembers the error, other than io.EOF, that ended r.
+type readErrRecorder struct {
+	r   io.Reader
+	err error
+}
+
+func (r *readErrRecorder) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if err != nil && err != io.EOF {
+		r.err = err
+	}
+	return n, err
+}
+
+// ExecImport runs a command inside the target container and streams stdin into it.
+// This is the inverse of ExecDump — used to pipe data (e.g. SQL dumps) into a container.
+//
+// It fails if the command exits non-zero, if stdin returns an error (the
+// command may well have exited 0 on the truncated input), or if the command
+// exits before stdin was fully written. It does not wait for a stdin that
+// stays blocked after the command has exited, so a Read may still be pending
+// when it returns; closing the source releases it.
+func (c *Client) ExecImport(ctx context.Context, containerID string, cmd []string, extraEnv []string, stdin io.Reader) error {
+	session, err := c.startExec(ctx, containerID, client.ExecCreateOptions{Cmd: cmd, Env: extraEnv, AttachStdin: true})
+	if err != nil {
+		return err
+	}
+	defer session.close()
+
+	copied := make(chan stdinCopy, 1)
+	go func() {
+		src := &readErrRecorder{r: stdin}
+		_, err := io.Copy(session.conn.Conn, src)
+		if src.err != nil {
+			copied <- stdinCopy{readErr: src.err}
+		} else {
+			copied <- stdinCopy{writeErr: err}
+		}
+		// The result is recorded before the command can see the end of its
+		// input, so it is always there for a command that read to the end.
+		_ = session.conn.CloseWrite()
+	}()
+
+	// The output stream ends when the command exits, whatever the stdin copy
+	// is doing. Closing the connection then fails a write still in progress,
+	// but nothing here can interrupt a blocked stdin.Read, hence the limit.
+	cmdErr := session.finish("exec import")
+	session.close()
+	var in stdinCopy
+	select {
+	case in = <-copied:
+	case <-time.After(stdinSettleWait):
+		in.writeErr = errors.New("still waiting for input")
+	}
+
+	switch {
+	case cmdErr != nil && in.readErr != nil && ctx.Err() == nil:
+		return fmt.Errorf("%w (reading its stdin also failed: %w)", cmdErr, in.readErr)
+	case cmdErr != nil:
+		// A failed write is only the consequence of the command's exit.
+		return cmdErr
+	case in.readErr != nil:
+		return fmt.Errorf("reading stdin for exec: %w", in.readErr)
+	case in.writeErr != nil:
+		return fmt.Errorf("exec command exited with code 0 before all of its stdin was written: %w", in.writeErr)
 	}
 	return nil
 }
@@ -151,53 +267,12 @@ func (c *Client) ExecImport(ctx context.Context, containerID string, cmd []strin
 // finish, and returns an error when it exits non-zero (with captured stderr)
 // or when ctx is cancelled. Used for pre/post-backup scripts.
 func (c *Client) ExecCommand(ctx context.Context, containerID string, cmd []string) error {
-	execConfig := client.ExecCreateOptions{
-		Cmd:          cmd,
-		AttachStdout: true,
-		AttachStderr: true,
-	}
-
-	execID, err := c.cli.ExecCreate(ctx, containerID, execConfig)
-	if err != nil {
-		return fmt.Errorf("exec create: %w", err)
-	}
-
-	resp, err := c.cli.ExecAttach(ctx, execID.ID, client.ExecAttachOptions{})
-	if err != nil {
-		return fmt.Errorf("exec attach: %w", err)
-	}
-	defer resp.Close()
-
-	// I/O on the hijacked connection does not honour context on its own:
-	// closing the connection is the only way to unblock the copy below.
-	stopWatch := context.AfterFunc(ctx, func() { resp.Close() })
-	defer stopWatch()
-
-	stdout := newBoundedBuffer(execOutputLimit)
-	stderr := newBoundedBuffer(execOutputLimit)
-	if _, demuxErr := stdcopy.StdCopy(stdout, stderr, resp.Reader); demuxErr != nil {
-		log.Debug().Err(demuxErr).Msg("demuxing exec output")
-	}
-
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return fmt.Errorf("exec command cancelled: %w", ctxErr)
-	}
-
-	if stdout.Len() > 0 {
-		log.Debug().Str("stdout", stdout.String()).Msg("exec command output")
-	}
-
-	exitCode, err := c.ExecExitCode(ctx, execID.ID)
+	session, err := c.startExec(ctx, containerID, client.ExecCreateOptions{Cmd: cmd})
 	if err != nil {
 		return err
 	}
-	if exitCode != 0 {
-		if msg := strings.TrimSpace(stderr.String()); msg != "" {
-			return fmt.Errorf("exec command exited with code %d: %s", exitCode, msg)
-		}
-		return fmt.Errorf("exec command exited with code %d", exitCode)
-	}
-	return nil
+	defer session.close()
+	return session.finish("exec command")
 }
 
 // execOutputLimit caps how much exec stdout/stderr is retained in memory.
@@ -234,24 +309,12 @@ func (b *boundedBuffer) String() string {
 	return b.buf.String()
 }
 
-// execExitPollInterval and execExitWait bound how long ExecExitCode waits for
+// execExitPollInterval and execExitWait bound how long waitExecExit waits for
 // Docker to record an exec's exit; variables so tests can shrink them.
 var (
 	execExitPollInterval = 100 * time.Millisecond
 	execExitWait         = 10 * time.Second
 )
-
-// ExecExitCode returns the exit code of the exec after the reader has been
-// fully consumed and closed.
-func (c *Client) ExecExitCode(ctx context.Context, execID string) (int, error) {
-	return waitExecExit(ctx, func(ctx context.Context) (bool, int, error) {
-		inspect, err := c.cli.ExecInspect(ctx, execID, client.ExecInspectOptions{})
-		if err != nil {
-			return false, -1, fmt.Errorf("exec inspect: %w", err)
-		}
-		return inspect.Running, inspect.ExitCode, nil
-	})
-}
 
 // waitExecExit polls inspect until the exec is no longer running and returns
 // its exit code. Docker closes an exec's output stream when the process
