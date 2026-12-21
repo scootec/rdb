@@ -74,6 +74,8 @@ func TestBoundedBufferLen(t *testing.T) {
 type fakeExec struct {
 	run     func(p *fakeProcess) int
 	inspect func(w http.ResponseWriter, r *http.Request) (handled bool)
+	// neverStarted makes inspect report an exec that Docker did not start.
+	neverStarted bool
 
 	exitCode atomic.Int64
 	exited   atomic.Bool
@@ -123,7 +125,11 @@ func (f *fakeExec) client(t *testing.T) *Client {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"ID":"exec1","Running":%t,"ExitCode":%d}`, !f.exited.Load(), f.exitCode.Load())
+		if f.neverStarted {
+			fmt.Fprint(w, `{"ID":"exec1","Running":false,"ExitCode":null,"Pid":0}`)
+			return
+		}
+		fmt.Fprintf(w, `{"ID":"exec1","Running":%t,"ExitCode":%d,"Pid":42}`, !f.exited.Load(), f.exitCode.Load())
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
@@ -336,6 +342,94 @@ func TestExecDumpCloseEarly(t *testing.T) {
 			_ = within(t, "Close", r.Close)
 			_ = within(t, "Read", func() error { <-readDone; return nil })
 		})
+	}
+}
+
+func TestExecNeverStarted(t *testing.T) {
+	const reason = "Container ctr is not running"
+	uses := map[string]func(c *Client) error{
+		"dump": func(c *Client) error {
+			r, err := c.ExecDump(context.Background(), "ctr", []string{"dump"}, nil)
+			if err != nil {
+				return err
+			}
+			defer r.Close()
+			_, err = io.ReadAll(r)
+			return err
+		},
+		"import": func(c *Client) error {
+			return c.ExecImport(context.Background(), "ctr", []string{"psql"}, nil, strings.NewReader(""))
+		},
+		"command": func(c *Client) error {
+			return c.ExecCommand(context.Background(), "ctr", []string{"sh"})
+		},
+	}
+	for name, use := range uses {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeExec{neverStarted: true, run: func(p *fakeProcess) int { p.stderr(reason); return 0 }}
+			err := within(t, name, func() error { return use(f.client(t)) })
+			wantErr(t, err, "never started", reason)
+		})
+	}
+}
+
+func TestExecDumpEmptyFails(t *testing.T) {
+	r := openDump(t, context.Background(), &fakeExec{run: func(p *fakeProcess) int {
+		p.stderr("nothing to dump")
+		return 0
+	}})
+	_, err := io.ReadAll(r)
+	wantErr(t, err, "wrote no output", "nothing to dump")
+}
+
+// A stream cut off inside a frame is truncated even if the command, unaware,
+// goes on to exit 0.
+func TestExecStreamCutInsideFrame(t *testing.T) {
+	for name, partial := range map[string][]byte{
+		"header":       {1, 0, 0},
+		"whole header": {1, 0, 0, 0, 0, 0, 0, 5},
+		"payload":      {1, 0, 0, 0, 0, 0, 0, 5, 'a', 'b'},
+	} {
+		run := func(code int) func(p *fakeProcess) int {
+			return func(p *fakeProcess) int {
+				p.stdout("data")
+				p.stderr("oops")
+				_, _ = p.conn.Write(partial)
+				return code
+			}
+		}
+		t.Run(name, func(t *testing.T) {
+			r := openDump(t, context.Background(), &fakeExec{run: run(0)})
+			_, err := io.ReadAll(r)
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Errorf("dump error = %v, want io.ErrUnexpectedEOF", err)
+			}
+
+			// For a command only its exit code counts, not its output.
+			c := (&fakeExec{run: run(0)}).client(t)
+			if err := c.ExecCommand(context.Background(), "ctr", []string{"sh"}); err != nil {
+				t.Errorf("ExecCommand() error = %v, want nil for exit code 0", err)
+			}
+			c = (&fakeExec{run: run(3)}).client(t)
+			wantErr(t, c.ExecCommand(context.Background(), "ctr", []string{"sh"}), "exited with code 3: oops")
+		})
+	}
+}
+
+func TestFrameReaderAnyReadSize(t *testing.T) {
+	stream := "\x01\x00\x00\x00\x00\x00\x00\x03abc" + "\x02\x00\x00\x00\x00\x00\x00\x00" + "\x01\x00\x00\x00\x00\x00\x00\x01d"
+	complete := map[int]bool{0: true, 11: true, 19: true, 28: true}
+	for end := range len(stream) + 1 {
+		for name, r := range map[string]io.Reader{
+			"whole":         strings.NewReader(stream[:end]),
+			"byte by byte":  iotest.OneByteReader(strings.NewReader(stream[:end])),
+			"EOF with data": iotest.DataErrReader(strings.NewReader(stream[:end])),
+		} {
+			_, err := io.ReadAll(&frameReader{r: r})
+			if complete[end] != (err == nil) {
+				t.Errorf("%s: first %d bytes: error = %v, want complete: %t", name, end, err, complete[end])
+			}
+		}
 	}
 }
 

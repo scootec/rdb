@@ -3,6 +3,7 @@ package docker
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -63,12 +64,57 @@ func (s *execSession) close() {
 }
 
 // demux copies the command's stdout to w and captures its stderr until the
-// output stream ends. A nil error means the stream ended by itself rather
-// than being cut off by an I/O error or by cancellation.
+// output stream ends. A nil error means the stream ended by itself, at the end
+// of a frame, rather than being cut off by an I/O error or by cancellation.
 func (s *execSession) demux(w io.Writer) error {
-	_, err := stdcopy.StdCopy(w, s.stderr, s.conn.Reader)
+	_, err := stdcopy.StdCopy(w, s.stderr, &frameReader{r: s.conn.Reader})
 	return err
 }
+
+// frameHeaderLen is the length of the header before each frame of Docker's
+// multiplexed stream; its last 4 bytes are the big-endian payload size.
+const frameHeaderLen = 8
+
+// frameReader passes a multiplexed stream through and turns an io.EOF inside
+// a frame into io.ErrUnexpectedEOF. stdcopy.StdCopy drops such a partial frame
+// without an error, which would hide a connection that was cut off.
+type frameReader struct {
+	r io.Reader
+
+	header    [frameHeaderLen]byte
+	headerLen int    // header bytes seen of the current frame
+	payload   uint32 // payload bytes left of the current frame
+}
+
+func (f *frameReader) Read(p []byte) (int, error) {
+	n, err := f.r.Read(p)
+	f.advance(p[:n])
+	if err == io.EOF && (f.headerLen > 0 || f.payload > 0) {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+func (f *frameReader) advance(p []byte) {
+	for len(p) > 0 {
+		if f.payload > 0 {
+			skip := min(uint64(f.payload), uint64(len(p)))
+			f.payload -= uint32(skip)
+			p = p[skip:]
+			continue
+		}
+		n := copy(f.header[f.headerLen:], p)
+		f.headerLen += n
+		p = p[n:]
+		if f.headerLen == frameHeaderLen {
+			f.payload = binary.BigEndian.Uint32(f.header[4:])
+			f.headerLen = 0
+		}
+	}
+}
+
+// errExecNeverStarted reports an exec whose command was never run.
+var errExecNeverStarted = errors.New("exec command was never started (the container may have stopped or been paused)")
 
 // exitError returns nil if the command exited 0, and otherwise an error with
 // its exit code and stderr, or saying why the exit code is unknown. Only
@@ -79,8 +125,18 @@ func (s *execSession) exitError(ctx context.Context) error {
 		if err != nil {
 			return false, -1, fmt.Errorf("exec inspect: %w", err)
 		}
+		// If the container stops between create and attach, Docker accepts
+		// the attach but never starts the command and records no exit code,
+		// which the client reports as 0. Only the PID tells: Docker keeps
+		// the PID of a command that did start after it has exited.
+		if !inspect.Running && inspect.ExitCode == 0 && inspect.PID == 0 {
+			return false, -1, errExecNeverStarted
+		}
 		return inspect.Running, inspect.ExitCode, nil
 	})
+	if errors.Is(err, errExecNeverStarted) {
+		return s.withStderr(err)
+	}
 	if err != nil {
 		return err
 	}
@@ -128,9 +184,10 @@ type dumpReader struct {
 }
 
 // ExecDump runs a command inside the target container and returns a reader for
-// its stdout. If the command exits non-zero, or its exit code cannot be
-// determined, the reader returns an error (including the command's stderr) in
-// place of io.EOF: a stream that ends in io.EOF is complete.
+// its stdout. If the command exits non-zero, writes nothing at all, or its exit
+// code cannot be determined, the reader returns an error (including the
+// command's stderr) in place of io.EOF: a stream that ends in io.EOF is
+// complete.
 //
 // Cancelling ctx while output is still streaming unblocks pending reads,
 // which fail with the context's error. Once the output has ended by itself
@@ -156,10 +213,23 @@ func (c *Client) ExecDump(ctx context.Context, containerID string, cmd []string,
 	return r, nil
 }
 
-// dump copies the command's stdout to w and returns nil only if all of it was
-// copied and the command exited 0.
+// countingWriter counts the bytes written to w.
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// dump copies the command's stdout to w and returns nil only if there was
+// some, all of it was copied and the command exited 0.
 func (s *execSession) dump(lookupCtx context.Context, w io.Writer) error {
-	if err := s.demux(w); err != nil {
+	out := &countingWriter{w: w}
+	if err := s.demux(out); err != nil {
 		if ctxErr := s.ctx.Err(); ctxErr != nil {
 			err = fmt.Errorf("exec dump cancelled: %w", ctxErr)
 		} else {
@@ -167,7 +237,14 @@ func (s *execSession) dump(lookupCtx context.Context, w io.Writer) error {
 		}
 		return s.withStderr(err)
 	}
-	return s.exitError(lookupCtx)
+	if err := s.exitError(lookupCtx); err != nil {
+		return err
+	}
+	// Even the dump of an empty server has a header.
+	if out.n == 0 {
+		return s.withStderr(errors.New("exec command exited with code 0 but wrote no output"))
+	}
+	return nil
 }
 
 func (r *dumpReader) Read(p []byte) (int, error) {
