@@ -13,10 +13,11 @@ import (
 const pingTimeout = 10 * time.Second
 
 // Pinger sends healthchecks.io-style pings: a GET to the base URL on success,
-// a POST to <url>/fail with the error summary as the body on failure. Both
-// the hosted service and self-hosted healthchecks instances (any scheme/host,
-// including plain HTTP on a LAN) use these exact semantics. Ping failures are
-// logged and never propagate — a broken notifier must not fail a backup.
+// a POST with the error summary as the body on failure, to the same URL with
+// /fail appended to its path. Both the hosted service and self-hosted
+// healthchecks instances (any scheme/host, including plain HTTP on a LAN) use
+// these exact semantics. Ping failures are logged and never propagate — a
+// broken notifier must not fail a backup.
 type Pinger struct {
 	url    string
 	client *http.Client
@@ -34,6 +35,18 @@ func NewPinger(url string) *Pinger {
 	}
 }
 
+// failURL appends /fail to the path of a ping URL, keeping any query (such as
+// healthchecks' ?create=1) after it. It works on the string rather than a
+// parsed URL so that the rest is sent exactly as given; a malformed URL is
+// reported by the request itself.
+func failURL(url string) string {
+	end := strings.IndexAny(url, "?#")
+	if end < 0 {
+		end = len(url)
+	}
+	return strings.TrimRight(url[:end], "/") + "/fail" + url[end:]
+}
+
 // Ping reports the outcome of a run: runErr == nil signals success, anything
 // else pings the /fail endpoint with the error text.
 func (p *Pinger) Ping(job string, runErr error) {
@@ -47,7 +60,7 @@ func (p *Pinger) Ping(job string, runErr error) {
 		resp, err = p.client.Get(p.url)
 	} else {
 		body := strings.NewReader(fmt.Sprintf("%s failed: %s", job, runErr))
-		resp, err = p.client.Post(p.url+"/fail", "text/plain", body)
+		resp, err = p.client.Post(failURL(p.url), "text/plain", body)
 	}
 	if err != nil {
 		log.Warn().Err(err).Str("job", job).Msg("healthcheck ping failed")

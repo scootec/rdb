@@ -66,9 +66,9 @@ rdb initialises the repository on first run, backs up on the configured schedule
 | `TZ` | system zone (UTC in the image) | IANA time zone the cron schedules run in, e.g. `Australia/Sydney` (see [Time zone](#time-zone)) |
 | `RDB_BACKUP_TIMEOUT` | `2h` | Maximum duration of a single scheduled backup run (Go duration). A run that exceeds it is aborted so a hung dump cannot block future backups. `0` disables the limit |
 | `RDB_MAINTENANCE_TIMEOUT` | `12h` | Maximum duration of a single scheduled maintenance run (prune + check, Go duration). Prune and check of a large remote repository can take hours, so this is separate from and longer than the backup timeout. `0` disables the limit |
-| `RDB_SHUTDOWN_TIMEOUT` | `5m` | On SIGTERM/SIGINT, how long an in-flight run may keep going before it is aborted (see [Scheduler lifecycle](#scheduler-lifecycle)) |
+| `RDB_SHUTDOWN_TIMEOUT` | `5m` | On SIGTERM/SIGINT, how long an in-flight run may keep going before it is aborted (Go duration, see [Scheduler lifecycle](#scheduler-lifecycle)). `0` aborts it immediately |
 | `RDB_RESTIC_HOSTNAME` | `rdb` | Stable hostname recorded on snapshots (see [Retention and maintenance](#retention-and-maintenance)) |
-| `RDB_LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, `error` |
+| `RDB_LOG_LEVEL` | `info` | Log level: `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `panic` or `disabled` |
 | `RDB_EXCLUDE_BIND_MOUNTS` | `false` | Skip host bind mounts during volume backup |
 | `RDB_SKIP_INIT` | `false` | Skip automatic repository initialisation |
 | `RESTIC_KEEP_DAILY` | `7` | Daily snapshots to keep |
@@ -84,6 +84,17 @@ rdb initialises the repository on first run, backs up on the configured schedule
 | `RDB_HEALTH_GRACE` | `1h` | How far past its scheduled time a run may be before `rdb health` reports it overdue (Go duration, e.g. `90m`) |
 
 All backend credentials recognised by restic (`AWS_*`, `B2_*`, `AZURE_*`, `GOOGLE_*`, etc.) are passed through automatically.
+
+### Invalid values
+
+rdb refuses to start when a setting is invalid, rather than ignoring it and using the default. The error lists every invalid variable with its value and what is accepted. This applies to all commands, including `rdb health` and `rdb restore`. An unset or empty variable uses its default, except that an empty `RDB_MAINTENANCE_CRON` disables maintenance and an empty `TZ` means UTC.
+
+- **Booleans** accept `true`/`false`, `yes`/`no`, `on`/`off` and `1`/`0`, in any case.
+- **Durations** (the timeouts and `RDB_HEALTH_GRACE`) need a unit, such as `90s`, `45m` or `2h`, and cannot be negative. `0` needs no unit.
+- **`RESTIC_KEEP_*` counts** are whole numbers, so `30d` is an error. `RESTIC_KEEP_DAILY`, `_WEEKLY`, `_MONTHLY` and `_YEARLY` cannot be negative; for `RESTIC_KEEP_LAST` and `RESTIC_KEEP_HOURLY`, `0` or less means off.
+- **Schedules** are 5-field cron expressions, optionally prefixed with `CRON_TZ=<zone>`, or shorthands such as `@daily`.
+
+`RESTIC_KEEP_WITHIN`, the ping URLs and the repository settings are not checked at startup; a mistake there shows up when they are first used.
 
 ## Retention and maintenance
 
@@ -149,7 +160,7 @@ A backup run also counts as failed when it would otherwise back up less than you
 Set `RDB_HEALTHCHECK_URL` to a check's ping URL and rdb notifies it after every backup run — scheduled or manual:
 
 - **Success**: HTTP `GET` to the URL.
-- **Failure**: HTTP `POST` to `<url>/fail` with the error summary as the request body, so the alert shows *what* failed.
+- **Failure**: HTTP `POST` to the URL with `/fail` appended to its path (any query, such as `?create=1`, is kept) with the error summary as the request body, so the alert shows *what* failed.
 
 This works with [healthchecks.io](https://healthchecks.io) hosted checks and with self-hosted Healthchecks instances alike — the URL is used as-is, so any scheme, host, port, and ping-path prefix works, including plain HTTP on a private network:
 
@@ -186,7 +197,9 @@ rdb reads credentials from the target container's environment variables — no s
 | MySQL | `MYSQL_ROOT_PASSWORD` (preferred), or `MYSQL_USER` + `MYSQL_PASSWORD` |
 | MariaDB | `MARIADB_ROOT_PASSWORD` (preferred), or `MARIADB_USER` + `MARIADB_PASSWORD` |
 
-Dumps are stored in restic as `/databases/<project>/<service>/all_databases.sql`.
+For MariaDB root, rdb tries the root password first and falls back to logging in without a password (unix-socket authentication, or a local root account without a password) if the server rejects it. Both the official image and the LinuxServer image therefore work.
+
+Dumps are stored in restic as `/databases/<project>/<service>/<type>/all_databases.sql`, where `<type>` is `postgres`, `mysql` or `mariadb`.
 
 ## Volume backup
 
@@ -317,6 +330,7 @@ Database dumps are created with clean/drop statements (`pg_dumpall --clean --if-
 - Every database, role, and table **present in the backup** is dropped and recreated, so those objects end up exactly in the backup state — no "already exists" or duplicate-key errors.
 - Objects created **after** the backup was taken (extra databases, roles, or tables that are not in the backup) are **not** removed. If you need a target that exactly matches the backup, restore into a fresh database container.
 - For PostgreSQL, statements affecting the role the restore connects as (`POSTGRES_USER`) are skipped — that role always already exists in the target, and PostgreSQL would reject dropping it. Its attributes are still applied via `ALTER ROLE`.
+- For MySQL and MariaDB, a restore as root ends with `FLUSH PRIVILEGES`, so restored accounts work straight away without restarting the server.
 
 The import fails loudly on the first unexpected SQL error instead of continuing with partial data.
 

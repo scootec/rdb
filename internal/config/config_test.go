@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -28,24 +29,50 @@ func TestEnvOrDefault(t *testing.T) {
 	})
 }
 
+// checkProblems asserts that p recorded a problem naming key and value exactly
+// when wantErr is set.
+func checkProblems(t *testing.T, p envParser, key, value string, wantErr bool) {
+	t.Helper()
+	if !wantErr {
+		if len(p.problems) != 0 {
+			t.Errorf("unexpected problems for %q: %v", value, p.problems)
+		}
+		return
+	}
+	if len(p.problems) != 1 {
+		t.Fatalf("got %d problems for %q, want 1: %v", len(p.problems), value, p.problems)
+	}
+	if !strings.Contains(p.problems[0], key) || !strings.Contains(p.problems[0], value) {
+		t.Errorf("problem %q does not name %s and %q", p.problems[0], key, value)
+	}
+}
+
 func TestEnvBool(t *testing.T) {
 	tests := []struct {
-		name  string
-		value string
-		set   bool
-		def   bool
-		want  bool
+		name    string
+		value   string
+		set     bool
+		def     bool
+		want    bool
+		wantErr bool
 	}{
-		{"unset returns default true", "", false, true, true},
-		{"unset returns default false", "", false, false, false},
-		{"true", "true", true, false, true},
-		{"1", "1", true, false, true},
-		{"TRUE", "TRUE", true, false, true},
-		{"false", "false", true, true, false},
-		{"0", "0", true, true, false},
-		// strconv.ParseBool rejects "yes"; invalid values fall back to default.
-		{"yes is invalid and falls back to default", "yes", true, false, false},
-		{"garbage falls back to default true", "banana", true, true, true},
+		{name: "unset returns default true", def: true, want: true},
+		{name: "unset returns default false"},
+		{name: "empty returns default", set: true, def: true, want: true},
+		{name: "blank returns default", value: "  ", set: true, def: true, want: true},
+		{name: "true", value: "true", set: true, want: true},
+		{name: "1", value: "1", set: true, want: true},
+		{name: "TRUE", value: "TRUE", set: true, want: true},
+		{name: "t", value: "t", set: true, want: true},
+		{name: "yes", value: "yes", set: true, want: true},
+		{name: "On", value: "On", set: true, want: true},
+		{name: "surrounding space", value: " YES ", set: true, want: true},
+		{name: "false", value: "false", set: true, def: true},
+		{name: "0", value: "0", set: true, def: true},
+		{name: "No", value: "No", set: true, def: true},
+		{name: "OFF", value: "OFF", set: true, def: true},
+		{name: "garbage is an error", value: "banana", set: true, def: true, want: true, wantErr: true},
+		{name: "other number is an error", value: "2", set: true, wantErr: true},
 	}
 
 	for _, tt := range tests {
@@ -53,27 +80,35 @@ func TestEnvBool(t *testing.T) {
 			if tt.set {
 				t.Setenv("RDB_TEST_BOOL", tt.value)
 			}
-			if got := envBool("RDB_TEST_BOOL", tt.def); got != tt.want {
-				t.Errorf("envBool(%q, %v) = %v, want %v", tt.value, tt.def, got, tt.want)
+			var p envParser
+			if got := p.bool("RDB_TEST_BOOL", tt.def); got != tt.want {
+				t.Errorf("bool(%q, %v) = %v, want %v", tt.value, tt.def, got, tt.want)
 			}
+			checkProblems(t, p, "RDB_TEST_BOOL", tt.value, tt.wantErr)
 		})
 	}
 }
 
 func TestEnvInt(t *testing.T) {
 	tests := []struct {
-		name  string
-		value string
-		set   bool
-		def   int
-		want  int
+		name    string
+		value   string
+		set     bool
+		want    int
+		wantErr bool
+		// countErr is whether the value is rejected by count, which also
+		// refuses negatives.
+		countErr bool
 	}{
-		{"unset returns default", "", false, 7, 7},
-		{"valid int", "42", true, 7, 42},
-		{"zero", "0", true, 7, 0},
-		{"negative", "-3", true, 7, -3},
-		{"garbage falls back to default", "many", true, 7, 7},
-		{"float falls back to default", "1.5", true, 7, 7},
+		{name: "unset returns default", want: 7},
+		{name: "empty returns default", set: true, want: 7},
+		{name: "valid int", value: "42", set: true, want: 42},
+		{name: "surrounding space", value: " 42 ", set: true, want: 42},
+		{name: "zero", value: "0", set: true, want: 0},
+		{name: "negative", value: "-3", set: true, want: -3, countErr: true},
+		{name: "garbage is an error", value: "many", set: true, want: 7, wantErr: true, countErr: true},
+		{name: "unit is an error", value: "30d", set: true, want: 7, wantErr: true, countErr: true},
+		{name: "float is an error", value: "1.5", set: true, want: 7, wantErr: true, countErr: true},
 	}
 
 	for _, tt := range tests {
@@ -81,26 +116,36 @@ func TestEnvInt(t *testing.T) {
 			if tt.set {
 				t.Setenv("RDB_TEST_INT", tt.value)
 			}
-			if got := envInt("RDB_TEST_INT", tt.def); got != tt.want {
-				t.Errorf("envInt(%q, %d) = %d, want %d", tt.value, tt.def, got, tt.want)
+			var p envParser
+			if got := p.int("RDB_TEST_INT", 7); got != tt.want {
+				t.Errorf("int(%q) = %d, want %d", tt.value, got, tt.want)
 			}
+			checkProblems(t, p, "RDB_TEST_INT", tt.value, tt.wantErr)
+
+			var pc envParser
+			pc.count("RDB_TEST_INT", 7)
+			checkProblems(t, pc, "RDB_TEST_INT", tt.value, tt.countErr)
 		})
 	}
 }
 
 func TestEnvDuration(t *testing.T) {
 	tests := []struct {
-		name  string
-		value string
-		set   bool
-		def   time.Duration
-		want  time.Duration
+		name    string
+		value   string
+		set     bool
+		want    time.Duration
+		wantErr bool
 	}{
-		{"unset returns default", "", false, time.Hour, time.Hour},
-		{"valid duration", "90m", true, time.Hour, 90 * time.Minute},
-		{"seconds", "30s", true, time.Hour, 30 * time.Second},
-		{"garbage falls back to default", "soon", true, time.Hour, time.Hour},
-		{"bare number falls back to default", "5", true, time.Hour, time.Hour},
+		{name: "unset returns default", want: time.Hour},
+		{name: "empty returns default", set: true, want: time.Hour},
+		{name: "valid duration", value: "90m", set: true, want: 90 * time.Minute},
+		{name: "seconds", value: "30s", set: true, want: 30 * time.Second},
+		{name: "surrounding space", value: " 30s ", set: true, want: 30 * time.Second},
+		{name: "zero needs no unit", value: "0", set: true, want: 0},
+		{name: "garbage is an error", value: "soon", set: true, want: time.Hour, wantErr: true},
+		{name: "bare number is an error", value: "5", set: true, want: time.Hour, wantErr: true},
+		{name: "negative is an error", value: "-5m", set: true, want: time.Hour, wantErr: true},
 	}
 
 	for _, tt := range tests {
@@ -108,9 +153,11 @@ func TestEnvDuration(t *testing.T) {
 			if tt.set {
 				t.Setenv("RDB_TEST_DURATION", tt.value)
 			}
-			if got := envDuration("RDB_TEST_DURATION", tt.def); got != tt.want {
-				t.Errorf("envDuration(%q, %v) = %v, want %v", tt.value, tt.def, got, tt.want)
+			var p envParser
+			if got := p.duration("RDB_TEST_DURATION", time.Hour); got != tt.want {
+				t.Errorf("duration(%q) = %v, want %v", tt.value, got, tt.want)
 			}
+			checkProblems(t, p, "RDB_TEST_DURATION", tt.value, tt.wantErr)
 		})
 	}
 }
@@ -178,9 +225,9 @@ func TestLoad(t *testing.T) {
 		if cfg.LogLevel != "info" {
 			t.Errorf("LogLevel = %q, want %q", cfg.LogLevel, "info")
 		}
-		if cfg.IncludeProjectName || cfg.ExcludeBindMounts || cfg.SkipInit {
-			t.Errorf("bool defaults = %v/%v/%v, want all false",
-				cfg.IncludeProjectName, cfg.ExcludeBindMounts, cfg.SkipInit)
+		if cfg.ExcludeBindMounts || cfg.SkipInit {
+			t.Errorf("bool defaults = %v/%v, want both false",
+				cfg.ExcludeBindMounts, cfg.SkipInit)
 		}
 		if cfg.KeepDaily != 7 || cfg.KeepWeekly != 4 || cfg.KeepMonthly != 12 || cfg.KeepYearly != 3 {
 			t.Errorf("retention defaults = %d/%d/%d/%d, want 7/4/12/3",
@@ -219,7 +266,6 @@ func TestLoad(t *testing.T) {
 		t.Setenv("RDB_MAINTENANCE_CRON", "30 3 * * 6")
 		t.Setenv("RDB_RESTIC_HOSTNAME", "my-backup-host")
 		t.Setenv("RDB_LOG_LEVEL", "debug")
-		t.Setenv("RDB_INCLUDE_PROJECT_NAME", "true")
 		t.Setenv("RDB_EXCLUDE_BIND_MOUNTS", "1")
 		t.Setenv("RDB_SKIP_INIT", "true")
 		t.Setenv("RESTIC_KEEP_DAILY", "14")
@@ -246,9 +292,9 @@ func TestLoad(t *testing.T) {
 		if cfg.LogLevel != "debug" {
 			t.Errorf("LogLevel = %q", cfg.LogLevel)
 		}
-		if !cfg.IncludeProjectName || !cfg.ExcludeBindMounts || !cfg.SkipInit {
-			t.Errorf("bools = %v/%v/%v, want all true",
-				cfg.IncludeProjectName, cfg.ExcludeBindMounts, cfg.SkipInit)
+		if !cfg.ExcludeBindMounts || !cfg.SkipInit {
+			t.Errorf("bools = %v/%v, want both true",
+				cfg.ExcludeBindMounts, cfg.SkipInit)
 		}
 		if cfg.KeepDaily != 14 || cfg.KeepLast != 5 || cfg.KeepWithin != "30d" {
 			t.Errorf("KeepDaily/KeepLast/KeepWithin = %d/%d/%q, want 14/5/30d",
@@ -367,6 +413,96 @@ func TestLoad(t *testing.T) {
 
 		if _, err := Load(); err == nil {
 			t.Fatal("Load() expected error for unknown TZ, got nil")
+		}
+	})
+
+	setRequired := func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("RESTIC_REPOSITORY", "/repo")
+		t.Setenv("RESTIC_PASSWORD", "pw")
+	}
+
+	t.Run("removed RDB_INCLUDE_PROJECT_NAME is ignored", func(t *testing.T) {
+		setRequired(t)
+		t.Setenv("RDB_INCLUDE_PROJECT_NAME", "banana")
+		if _, err := Load(); err != nil {
+			t.Fatalf("Load() unexpected error: %v", err)
+		}
+	})
+
+	t.Run("accepted values", func(t *testing.T) {
+		for _, tt := range []struct{ key, value string }{
+			{"RDB_CRON_SCHEDULE", "@daily"},
+			{"RDB_CRON_SCHEDULE", "CRON_TZ=America/New_York 0 4 * * 0"},
+			{"RDB_MAINTENANCE_CRON", "CRON_TZ=America/New_York 0 4 * * 0"},
+			{"RDB_LOG_LEVEL", "WARN"},
+			{"RDB_LOG_LEVEL", "disabled"},
+			{"RDB_BACKUP_TIMEOUT", "0"},
+			// Only passed to restic when positive, so negative means off.
+			{"RESTIC_KEEP_LAST", "-1"},
+			{"RESTIC_KEEP_HOURLY", "-1"},
+		} {
+			setRequired(t)
+			t.Setenv(tt.key, tt.value)
+			if _, err := Load(); err != nil {
+				t.Errorf("Load() with %s=%q unexpected error: %v", tt.key, tt.value, err)
+			}
+		}
+	})
+
+	t.Run("invalid values are errors naming the variable and value", func(t *testing.T) {
+		for _, tt := range []struct{ key, value string }{
+			{"RDB_CRON_SCHEDULE", "daily"},
+			{"RDB_CRON_SCHEDULE", "0 0 2 * * *"},
+			{"RDB_CRON_SCHEDULE", "CRON_TZ=Mars/Olympus_Mons 0 2 * * *"},
+			{"RDB_CRON_SCHEDULE", "CRON_TZ=UTC"},
+			{"RDB_MAINTENANCE_CRON", "never"},
+			{"RDB_LOG_LEVEL", "verbose"},
+			{"RDB_EXCLUDE_BIND_MOUNTS", "banana"},
+			{"RDB_SKIP_INIT", "banana"},
+			{"RDB_BACKUP_TIMEOUT", "-1h"},
+			{"RDB_MAINTENANCE_TIMEOUT", "12"},
+			{"RDB_SHUTDOWN_TIMEOUT", "soon"},
+			{"RDB_HEALTH_GRACE", "1 hour"},
+			// Always passed to restic, which rejects negative counts.
+			{"RESTIC_KEEP_DAILY", "-1"},
+			{"RESTIC_KEEP_WEEKLY", "-1"},
+			{"RESTIC_KEEP_MONTHLY", "-1"},
+			{"RESTIC_KEEP_YEARLY", "-1"},
+			{"RESTIC_KEEP_LAST", "all"},
+			{"RESTIC_KEEP_HOURLY", "24h"},
+		} {
+			setRequired(t)
+			t.Setenv(tt.key, tt.value)
+			_, err := Load()
+			if err == nil {
+				t.Errorf("Load() with %s=%q expected error, got nil", tt.key, tt.value)
+				continue
+			}
+			if !strings.Contains(err.Error(), tt.key) || !strings.Contains(err.Error(), tt.value) {
+				t.Errorf("error %q does not name %s and %q", err, tt.key, tt.value)
+			}
+		}
+	})
+
+	t.Run("all problems are reported in one error", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("RESTIC_REPOSITORY", "/repo")
+		t.Setenv("RDB_EXCLUDE_BIND_MOUNTS", "banana")
+		t.Setenv("RESTIC_KEEP_DAILY", "30d")
+		t.Setenv("RDB_CRON_SCHEDULE", "daily")
+		t.Setenv("TZ", "Mars/Olympus_Mons")
+
+		_, err := Load()
+		if err == nil {
+			t.Fatal("Load() expected error, got nil")
+		}
+		for _, key := range []string{
+			"RESTIC_PASSWORD", "RDB_EXCLUDE_BIND_MOUNTS", "RESTIC_KEEP_DAILY", "RDB_CRON_SCHEDULE", "TZ",
+		} {
+			if !strings.Contains(err.Error(), key) {
+				t.Errorf("error %q does not mention %s", err, key)
+			}
 		}
 	})
 }
