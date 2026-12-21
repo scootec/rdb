@@ -7,7 +7,7 @@ import "fmt"
 
 // credentials holds the user and password selected from a container's
 // environment variables. An empty password means no password is passed to
-// the client (e.g. unix-socket auth).
+// the client.
 type credentials struct {
 	user     string
 	password string
@@ -31,24 +31,54 @@ func mysqlCreds(env map[string]string) credentials {
 	return credentials{user: env["MYSQL_USER"], password: env["MYSQL_PASSWORD"]}
 }
 
-// mariadbCreds selects credentials for the official mariadb image.
-// MariaDB images typically configure root with unix socket auth, so
-// password-based root login fails. When a root password env var is present
-// we know MariaDB is installed and can use socket auth by exec'ing as root
-// without a password. Only fall back to password auth for non-root users.
+// mariadbCreds selects credentials for MariaDB images: root with
+// MARIADB_ROOT_PASSWORD (or MYSQL_ROOT_PASSWORD) when set, otherwise the
+// MARIADB_USER/MYSQL_USER account. The root password is only a candidate:
+// some images give local root a passwordless login and refuse it, which
+// withRootAuthProbe resolves inside the container.
 func mariadbCreds(env map[string]string) credentials {
-	if env["MARIADB_ROOT_PASSWORD"] != "" || env["MYSQL_ROOT_PASSWORD"] != "" {
-		return credentials{user: "root"}
+	password := env["MARIADB_ROOT_PASSWORD"]
+	if password == "" {
+		password = env["MYSQL_ROOT_PASSWORD"]
+	}
+	if password != "" {
+		return credentials{user: "root", password: password}
 	}
 	user := env["MARIADB_USER"]
 	if user == "" {
 		user = env["MYSQL_USER"]
 	}
-	password := env["MARIADB_PASSWORD"]
+	password = env["MARIADB_PASSWORD"]
 	if password == "" {
 		password = env["MYSQL_PASSWORD"]
 	}
 	return credentials{user: user, password: password}
+}
+
+// rootAuthProbeScript picks between password and passwordless login for
+// MariaDB root, then runs the command given as its positional parameters.
+//
+// The password (MYSQL_PWD) is dropped only once a passwordless login is
+// known to work. If neither login works, the command runs with the password
+// so that its own error, about the configured credentials, reaches stderr.
+//
+// The probes read /dev/null because stdin is the SQL dump on import, and
+// discard their output because stdout is the SQL dump on backup. exec
+// preserves the command's exit code and stderr.
+const rootAuthProbeScript = `probe() { mariadb --user=root --execute='SELECT 1' </dev/null >/dev/null 2>&1; }
+if ! probe && (unset MYSQL_PWD; probe); then unset MYSQL_PWD; fi
+exec "$@"`
+
+// withRootAuthProbe wraps a mariadb client command so that root logs in with
+// the password where the server accepts it (official images) and without one
+// where it does not (LinuxServer images, whose local root has no password).
+// Commands for other users, or without a password, are returned unchanged.
+func withRootAuthProbe(c credentials, cmd []string) []string {
+	if c.user != "root" || c.password == "" {
+		return cmd
+	}
+	// The argument after the script is $0; the command starts at $1.
+	return append([]string{"sh", "-c", rootAuthProbeScript, "sh"}, cmd...)
 }
 
 // pgExtraEnv returns the extra environment for postgres clients, or nil when
@@ -115,6 +145,13 @@ func DumpCmd(env map[string]string, dbType string) (cmd []string, extraEnv []str
 			// silently incomplete dump that exits 0. A backup must fail
 			// loudly instead of archiving whatever subset survived.
 			"--add-drop-table",
+			// On a server with GTIDs enabled (the default in recent MySQL)
+			// the dump would otherwise set GTID_PURGED, which the server
+			// it was taken from rejects because it already executed those
+			// transactions, aborting an in-place restore. The value only
+			// matters for seeding replicas. loose- turns the option into a
+			// warning for MariaDB's mysqldump, which does not know it.
+			"--loose-set-gtid-purged=OFF",
 		}
 		return cmd, mysqlExtraEnv(c), nil
 
@@ -137,7 +174,7 @@ func DumpCmd(env map[string]string, dbType string) (cmd []string, extraEnv []str
 			"--triggers",
 			"--add-drop-table",
 		}
-		return cmd, mysqlExtraEnv(c), nil
+		return withRootAuthProbe(c, cmd), mysqlExtraEnv(c), nil
 
 	default:
 		return nil, nil, fmt.Errorf("unknown database type: %s", dbType)
@@ -169,7 +206,7 @@ func ImportCmd(env map[string]string, dbType string) (cmd []string, extraEnv []s
 
 	case "mariadb":
 		c := mariadbCreds(env)
-		return []string{"mariadb", "--user=" + c.user}, mysqlExtraEnv(c), nil
+		return withRootAuthProbe(c, []string{"mariadb", "--user=" + c.user}), mysqlExtraEnv(c), nil
 
 	default:
 		return nil, nil, fmt.Errorf("unknown database type: %s", dbType)

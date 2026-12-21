@@ -5,6 +5,11 @@ import (
 	"testing"
 )
 
+// probed is the expected form of a mariadb command that connects as root.
+func probed(cmd ...string) []string {
+	return append([]string{"sh", "-c", rootAuthProbeScript, "sh"}, cmd...)
+}
+
 func TestDumpCmd(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -32,37 +37,43 @@ func TestDumpCmd(t *testing.T) {
 			name:         "mysql uses root with MYSQL_ROOT_PASSWORD",
 			env:          map[string]string{"MYSQL_ROOT_PASSWORD": "rootpw"},
 			dbType:       "mysql",
-			wantCmd:      []string{"mysqldump", "--user=root", "--all-databases", "--single-transaction", "--quick", "--routines", "--events", "--triggers", "--add-drop-table"},
+			wantCmd:      []string{"mysqldump", "--user=root", "--all-databases", "--single-transaction", "--quick", "--routines", "--events", "--triggers", "--add-drop-table", "--loose-set-gtid-purged=OFF"},
 			wantExtraEnv: []string{"MYSQL_PWD=rootpw"},
 		},
 		{
 			name:         "mysql falls back to MYSQL_USER when no root password",
 			env:          map[string]string{"MYSQL_USER": "app", "MYSQL_PASSWORD": "apppw"},
 			dbType:       "mysql",
-			wantCmd:      []string{"mysqldump", "--user=app", "--all-databases", "--single-transaction", "--quick", "--routines", "--events", "--triggers", "--add-drop-table"},
+			wantCmd:      []string{"mysqldump", "--user=app", "--all-databases", "--single-transaction", "--quick", "--routines", "--events", "--triggers", "--add-drop-table", "--loose-set-gtid-purged=OFF"},
 			wantExtraEnv: []string{"MYSQL_PWD=apppw"},
 		},
 		{
 			name:         "mysql with no credentials at all uses empty user, no password",
 			env:          map[string]string{},
 			dbType:       "mysql",
-			wantCmd:      []string{"mysqldump", "--user=", "--all-databases", "--single-transaction", "--quick", "--routines", "--events", "--triggers", "--add-drop-table"},
+			wantCmd:      []string{"mysqldump", "--user=", "--all-databases", "--single-transaction", "--quick", "--routines", "--events", "--triggers", "--add-drop-table", "--loose-set-gtid-purged=OFF"},
 			wantExtraEnv: nil,
 		},
 		{
-			// Socket auth: root password env present → exec as root with NO password.
-			name:         "mariadb with MARIADB_ROOT_PASSWORD uses root via socket auth",
+			name:         "mariadb with MARIADB_ROOT_PASSWORD probes root auth",
 			env:          map[string]string{"MARIADB_ROOT_PASSWORD": "rootpw"},
 			dbType:       "mariadb",
-			wantCmd:      []string{"mariadb-dump", "--user=root", "--all-databases", "--single-transaction", "--quick", "--routines", "--events", "--triggers", "--add-drop-table"},
-			wantExtraEnv: nil,
+			wantCmd:      probed("mariadb-dump", "--user=root", "--all-databases", "--single-transaction", "--quick", "--routines", "--events", "--triggers", "--add-drop-table"),
+			wantExtraEnv: []string{"MYSQL_PWD=rootpw"},
 		},
 		{
-			name:         "mariadb with MYSQL_ROOT_PASSWORD also uses root via socket auth",
+			name:         "mariadb with MYSQL_ROOT_PASSWORD also probes root auth",
 			env:          map[string]string{"MYSQL_ROOT_PASSWORD": "rootpw"},
 			dbType:       "mariadb",
-			wantCmd:      []string{"mariadb-dump", "--user=root", "--all-databases", "--single-transaction", "--quick", "--routines", "--events", "--triggers", "--add-drop-table"},
-			wantExtraEnv: nil,
+			wantCmd:      probed("mariadb-dump", "--user=root", "--all-databases", "--single-transaction", "--quick", "--routines", "--events", "--triggers", "--add-drop-table"),
+			wantExtraEnv: []string{"MYSQL_PWD=rootpw"},
+		},
+		{
+			name:         "mariadb prefers MARIADB_ROOT_PASSWORD over MYSQL_ROOT_PASSWORD",
+			env:          map[string]string{"MARIADB_ROOT_PASSWORD": "mariapw", "MYSQL_ROOT_PASSWORD": "mysqlpw"},
+			dbType:       "mariadb",
+			wantCmd:      probed("mariadb-dump", "--user=root", "--all-databases", "--single-transaction", "--quick", "--routines", "--events", "--triggers", "--add-drop-table"),
+			wantExtraEnv: []string{"MYSQL_PWD=mariapw"},
 		},
 		{
 			name:         "mariadb falls back to MARIADB_USER with password auth",
@@ -172,20 +183,25 @@ func TestImportCmd(t *testing.T) {
 			wantExtraEnv: []string{"MYSQL_PWD=apppw"},
 		},
 		{
-			// Socket auth: root password env present → exec as root with NO
-			// password, matching the backup side (issue #9).
-			name:         "mariadb with MARIADB_ROOT_PASSWORD uses root via socket auth",
+			name:         "mariadb with MARIADB_ROOT_PASSWORD probes root auth",
 			env:          map[string]string{"MARIADB_ROOT_PASSWORD": "rootpw"},
 			dbType:       "mariadb",
-			wantCmd:      []string{"mariadb", "--user=root"},
-			wantExtraEnv: nil,
+			wantCmd:      probed("mariadb", "--user=root"),
+			wantExtraEnv: []string{"MYSQL_PWD=rootpw"},
 		},
 		{
-			name:         "mariadb with MYSQL_ROOT_PASSWORD also uses root via socket auth",
+			name:         "mariadb with MYSQL_ROOT_PASSWORD also probes root auth",
 			env:          map[string]string{"MYSQL_ROOT_PASSWORD": "rootpw"},
 			dbType:       "mariadb",
-			wantCmd:      []string{"mariadb", "--user=root"},
-			wantExtraEnv: nil,
+			wantCmd:      probed("mariadb", "--user=root"),
+			wantExtraEnv: []string{"MYSQL_PWD=rootpw"},
+		},
+		{
+			name:         "mariadb prefers MARIADB_ROOT_PASSWORD over MYSQL_ROOT_PASSWORD",
+			env:          map[string]string{"MARIADB_ROOT_PASSWORD": "mariapw", "MYSQL_ROOT_PASSWORD": "mysqlpw"},
+			dbType:       "mariadb",
+			wantCmd:      probed("mariadb", "--user=root"),
+			wantExtraEnv: []string{"MYSQL_PWD=mariapw"},
 		},
 		{
 			name:         "mariadb falls back to MARIADB_USER with password auth",
