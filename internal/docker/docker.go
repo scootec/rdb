@@ -7,42 +7,31 @@ import (
 	"strings"
 	"time"
 
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 	"github.com/rs/zerolog/log"
+	"github.com/scootec/rdb/internal/snapshot"
 )
 
-const labelPrefix = "rdb."
+// VolumesDir is where rdb finds the named volumes of the Docker host, each in
+// <VolumesDir>/<name>/_data. Snapshots record these paths.
+const VolumesDir = "/var/lib/docker/volumes"
 
-// DefaultHookTimeout bounds a pre/post-backup script when no
-// rdb.{pre,post}-backup.timeout label is set.
-const DefaultHookTimeout = 15 * time.Minute
-
-// ContainerInfo holds parsed backup configuration for a single container.
+// ContainerInfo is a running container with rdb labels.
 type ContainerInfo struct {
 	ID   string
 	Name string
+	// Self is set for the container this process runs in, and MaybeSelf for
+	// each that may be it when that cannot be determined.
+	Self      bool
+	MaybeSelf bool
 
 	// Compose metadata
 	Project string
 	Service string
 
-	// Volume backup config
-	VolumesEnabled         bool
-	VolumesInclude         []string
-	VolumesExclude         []string
-	VolumeStopDuringBackup bool
-
-	// Database backup config
-	PostgresEnabled bool
-	MySQLEnabled    bool
-	MariaDBEnabled  bool
-
-	// Backup script hooks, run inside the container via `sh -c`
-	PreBackupCmd      string
-	PreBackupTimeout  time.Duration
-	PostBackupCmd     string
-	PostBackupTimeout time.Duration
+	BackupConfig
 
 	// All environment variables of the container (for DB credentials)
 	Env map[string]string
@@ -54,6 +43,10 @@ type ContainerInfo struct {
 // Client wraps the Docker Engine API client.
 type Client struct {
 	cli *client.Client
+	// selfID identifies the container this process runs in, see findSelf.
+	selfID string
+	// viaSocket is set if Docker is reached through its Unix socket.
+	viaSocket bool
 }
 
 // New creates a new Client using the DOCKER_HOST environment variable (or default socket).
@@ -62,7 +55,11 @@ func New() (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("creating docker client: %w", err)
 	}
-	return &Client{cli: cli}, nil
+	return &Client{
+		cli:       cli,
+		selfID:    ownContainerID(),
+		viaSocket: strings.HasPrefix(cli.DaemonHost(), "unix://"),
+	}, nil
 }
 
 // Close releases the underlying Docker client resources.
@@ -70,203 +67,239 @@ func (c *Client) Close() error {
 	return c.cli.Close()
 }
 
-// DiscoverContainers lists all running containers that have at least one rdb.* label.
-func (c *Client) DiscoverContainers(ctx context.Context) ([]ContainerInfo, error) {
-	f := make(client.Filters).Add("status", "running")
-
-	containers, err := c.cli.ContainerList(ctx, client.ContainerListOptions{Filters: f})
-	if err != nil {
-		return nil, fmt.Errorf("listing containers: %w", err)
-	}
-
-	var result []ContainerInfo
-	for _, ctr := range containers.Items {
-		if !hasRDBLabel(ctr.Labels) {
-			continue
-		}
-		info, err := c.parseContainer(ctx, ctr.ID, ctr.Labels)
-		if err != nil {
-			return nil, err
-		}
-		result = append(result, info)
-	}
-	return result, nil
-}
-
 // IdleContainer is a container with rdb labels that is not running, and so
 // cannot be backed up.
 type IdleContainer struct {
-	Name  string
-	State string
+	Name     string
+	State    string
+	OptedOut bool // see BackupConfig.OptedOut
 }
 
-// DiscoverIdleContainers lists containers that have rdb labels but are not
-// running (exited, restarting, paused, ...). Compose one-off containers
-// (`docker compose run`) are ignored: they copy their service's labels but
-// are never the service's backup target.
-func (c *Client) DiscoverIdleContainers(ctx context.Context) ([]IdleContainer, error) {
-	containers, err := c.cli.ContainerList(ctx, client.ContainerListOptions{All: true})
+// Inventory is every container that has at least one rdb.* label. Compose
+// one-off containers (`docker compose run`) are left out: they copy their
+// service's labels but are never the service's backup target.
+type Inventory struct {
+	Running []ContainerInfo
+	Idle    []IdleContainer // exited, restarting, paused, ...
+}
+
+// inventoryAttempts is how often the containers are listed when one
+// disappears before it could be inspected.
+const inventoryAttempts = 3
+
+// Inventory looks up all containers with rdb labels.
+func (c *Client) Inventory(ctx context.Context) (Inventory, error) {
+	for attempt := 1; ; attempt++ {
+		inv, vanished, err := c.takeInventory(ctx)
+		if err != nil {
+			return Inventory{}, err
+		}
+		if len(vanished) == 0 {
+			return inv, nil
+		}
+		// A container that is being recreated comes back under a new ID, so
+		// look again instead of leaving its replacement out.
+		if attempt == inventoryAttempts {
+			log.Warn().Strs("containers", vanished).Msg("containers were removed while looking them up, leaving them out")
+			return inv, nil
+		}
+	}
+}
+
+// takeInventory lists the containers once. vanished names those that were
+// removed between being listed and being inspected.
+func (c *Client) takeInventory(ctx context.Context) (inv Inventory, vanished []string, err error) {
+	list, err := c.cli.ContainerList(ctx, client.ContainerListOptions{All: true})
+	if err != nil {
+		return Inventory{}, nil, fmt.Errorf("listing containers: %w", err)
+	}
+
+	self := c.findSelf(list.Items)
+	for _, ctr := range list.Items {
+		if !hasRDBLabel(ctr.Labels) || strings.EqualFold(ctr.Labels["com.docker.compose.oneoff"], "true") {
+			continue
+		}
+		state := ctr.State
+		if state == container.StateRunning {
+			res, err := c.cli.ContainerInspect(ctx, ctr.ID, client.ContainerInspectOptions{})
+			if cerrdefs.IsNotFound(err) {
+				vanished = append(vanished, summaryName(ctr))
+				continue
+			}
+			if err != nil {
+				return Inventory{}, nil, fmt.Errorf("inspecting container %s: %w", summaryName(ctr), err)
+			}
+			// It may have stopped since it was listed.
+			if res.Container.State == nil || res.Container.State.Status == container.StateRunning {
+				info := containerInfo(res.Container)
+				info.Self = ctr.ID == self.id
+				info.MaybeSelf = self.candidates[ctr.ID]
+				inv.Running = append(inv.Running, info)
+				continue
+			}
+			state = res.Container.State.Status
+		}
+		inv.Idle = append(inv.Idle, IdleContainer{
+			Name:     summaryName(ctr),
+			State:    string(state),
+			OptedOut: parseLabels(ctr.Labels).OptedOut,
+		})
+	}
+	return inv, vanished, nil
+}
+
+func containerInfo(inspect container.InspectResponse) ContainerInfo {
+	return ContainerInfo{
+		ID:           inspect.ID,
+		Name:         strings.TrimPrefix(inspect.Name, "/"),
+		Project:      inspect.Config.Labels["com.docker.compose.project"],
+		Service:      inspect.Config.Labels["com.docker.compose.service"],
+		BackupConfig: parseLabels(inspect.Config.Labels),
+		Env:          parseEnvSlice(inspect.Config.Env),
+		Mounts:       inspect.Mounts,
+	}
+}
+
+func summaryName(ctr container.Summary) string {
+	if len(ctr.Names) == 0 {
+		return ctr.ID
+	}
+	return strings.TrimPrefix(ctr.Names[0], "/")
+}
+
+// ActiveContainer is a container with live processes, or one about to have
+// them: running, paused or restarting.
+type ActiveContainer struct {
+	ID   string
+	Name string
+	// Self is set for the container this process runs in, and MaybeSelf for
+	// each that may be it when that cannot be determined.
+	Self      bool
+	MaybeSelf bool
+	Mounts    []container.MountPoint
+}
+
+// ActiveContainers lists all active containers, whatever their labels, most
+// recently created first.
+func (c *Client) ActiveContainers(ctx context.Context) ([]ActiveContainer, error) {
+	// Docker lists the newest containers first. Everything is listed rather
+	// than filtered by status so that no state is missed by omission.
+	list, err := c.cli.ContainerList(ctx, client.ContainerListOptions{All: true})
 	if err != nil {
 		return nil, fmt.Errorf("listing containers: %w", err)
 	}
-	return idleContainers(containers.Items), nil
-}
 
-func idleContainers(items []container.Summary) []IdleContainer {
-	var result []IdleContainer
-	for _, ctr := range items {
-		if ctr.State == container.StateRunning || !hasRDBLabel(ctr.Labels) {
+	self := c.findSelf(list.Items)
+	var active []ActiveContainer
+	for _, ctr := range list.Items {
+		switch ctr.State {
+		case container.StateCreated, container.StateExited, container.StateDead, container.StateRemoving:
 			continue
 		}
-		if strings.EqualFold(ctr.Labels["com.docker.compose.oneoff"], "true") {
-			continue
-		}
-		name := ctr.ID
-		if len(ctr.Names) > 0 {
-			name = strings.TrimPrefix(ctr.Names[0], "/")
-		}
-		result = append(result, IdleContainer{Name: name, State: string(ctr.State)})
+		active = append(active, ActiveContainer{
+			ID:        ctr.ID,
+			Name:      summaryName(ctr),
+			Self:      ctr.ID == self.id,
+			MaybeSelf: self.candidates[ctr.ID],
+			Mounts:    ctr.Mounts,
+		})
 	}
-	return result
+	return active, nil
 }
 
-func hasRDBLabel(labels map[string]string) bool {
-	for k := range labels {
-		if strings.HasPrefix(k, labelPrefix) {
-			return true
-		}
+// VolumeDevice returns the host directory that backs the named volume if it was
+// created with one (driver_opts "o: bind" and "device: /srv/data"). Such a
+// volume and a bind mount of that directory are the same files, which the
+// volume's own path does not show. It returns "" for any other volume, and
+// for one that does not exist.
+func (c *Client) VolumeDevice(ctx context.Context, name string) (string, error) {
+	res, err := c.cli.VolumeInspect(ctx, name, client.VolumeInspectOptions{})
+	if cerrdefs.IsNotFound(err) {
+		return "", nil
 	}
-	return false
-}
-
-func (c *Client) parseContainer(ctx context.Context, id string, labels map[string]string) (ContainerInfo, error) {
-	res, err := c.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
 	if err != nil {
-		return ContainerInfo{}, fmt.Errorf("inspecting container %s: %w", id, err)
+		return "", fmt.Errorf("inspecting volume %s: %w", name, err)
 	}
-	inspect := res.Container
-
-	name := strings.TrimPrefix(inspect.Name, "/")
-	project := inspect.Config.Labels["com.docker.compose.project"]
-	service := inspect.Config.Labels["com.docker.compose.service"]
-
-	env := parseEnvSlice(inspect.Config.Env)
-
-	info := ContainerInfo{
-		ID:      id,
-		Name:    name,
-		Project: project,
-		Service: service,
-		Env:     env,
-		Mounts:  inspect.Mounts,
-
-		VolumesEnabled:         labelBool(labels, "rdb.volumes", false),
-		VolumeStopDuringBackup: labelBool(labels, "rdb.volumes.stop-during-backup", false),
-		PostgresEnabled:        labelBool(labels, "rdb.postgres", false),
-		MySQLEnabled:           labelBool(labels, "rdb.mysql", false),
-		MariaDBEnabled:         labelBool(labels, "rdb.mariadb", false),
-
-		PreBackupCmd:      strings.TrimSpace(labels["rdb.pre-backup"]),
-		PreBackupTimeout:  labelDuration(labels, "rdb.pre-backup.timeout", DefaultHookTimeout),
-		PostBackupCmd:     strings.TrimSpace(labels["rdb.post-backup"]),
-		PostBackupTimeout: labelDuration(labels, "rdb.post-backup.timeout", DefaultHookTimeout),
+	if res.Volume.Driver != "local" {
+		return "", nil
 	}
-
-	if inc := labels["rdb.volumes.include"]; inc != "" {
-		info.VolumesInclude = splitComma(inc)
+	for _, option := range strings.Split(res.Volume.Options["o"], ",") {
+		if option = strings.TrimSpace(option); option == "bind" || option == "rbind" {
+			return res.Volume.Options["device"], nil
+		}
 	}
-	if exc := labels["rdb.volumes.exclude"]; exc != "" {
-		info.VolumesExclude = splitComma(exc)
-	}
-
-	return info, nil
+	return "", nil
 }
 
-// ExecDumpReader is returned by ExecDump and provides access to stdout and
-// stderr of the executed command.
-type ExecDumpReader struct {
-	*execReader
+// StopTimeout is how long a container gets to exit after the stop signal
+// before Docker kills it.
+const StopTimeout = 30 * time.Second
+
+// RunState is what matters about a container when stopping and restarting it.
+type RunState struct {
+	// Running is also true for a paused or restarting container, as it is in
+	// Docker: starting it is a no-op and it has to be stopped to be at rest.
+	Running bool
+	// AutoRemove is set for a container that Docker deletes once it stops.
+	AutoRemove bool
 }
 
-// ExecID returns the Docker exec ID for inspecting exit codes.
-func (r *ExecDumpReader) ExecID() string {
-	return r.execID
-}
-
-// ExecDump runs a command inside the target container and returns a reader for
-// its stdout. Stderr is captured and available via the Stderr method after the
-// reader is closed. The caller is responsible for closing the returned reader.
-// Cancelling ctx closes the underlying connection and unblocks pending reads.
-func (c *Client) ExecDump(ctx context.Context, containerID string, cmd []string, extraEnv []string) (*ExecDumpReader, int, error) {
-	execConfig := client.ExecCreateOptions{
-		Cmd:          cmd,
-		Env:          extraEnv,
-		AttachStdout: true,
-		AttachStderr: true,
-	}
-
-	execID, err := c.cli.ExecCreate(ctx, containerID, execConfig)
+// RunState looks up whether the given container is running.
+func (c *Client) RunState(ctx context.Context, containerID string) (RunState, error) {
+	res, err := c.cli.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
 	if err != nil {
-		return nil, -1, fmt.Errorf("exec create: %w", err)
+		return RunState{}, err
 	}
-
-	resp, err := c.cli.ExecAttach(ctx, execID.ID, client.ExecAttachOptions{})
-	if err != nil {
-		return nil, -1, fmt.Errorf("exec attach: %w", err)
-	}
-
-	return &ExecDumpReader{&execReader{
-		cli:    c.cli,
-		execID: execID.ID,
-		conn:   resp.HijackedResponse,
-		ctx:    ctx,
-	}}, 0, nil
+	return RunState{
+		Running:    res.Container.State != nil && res.Container.State.Running,
+		AutoRemove: res.Container.HostConfig != nil && res.Container.HostConfig.AutoRemove,
+	}, nil
 }
 
-// StopContainer stops the given container.
+// StopContainer stops the given container. Docker completes the stop even if
+// ctx is cancelled before it has.
 func (c *Client) StopContainer(ctx context.Context, containerID string) error {
-	timeout := 30
+	timeout := int(StopTimeout.Seconds())
 	_, err := c.cli.ContainerStop(ctx, containerID, client.ContainerStopOptions{Timeout: &timeout})
 	return err
 }
 
-// StartContainer starts the given container.
+// StartContainer starts the given container. It does nothing if the container
+// is running, which includes one that is still being stopped.
 func (c *Client) StartContainer(ctx context.Context, containerID string) error {
 	_, err := c.cli.ContainerStart(ctx, containerID, client.ContainerStartOptions{})
 	return err
 }
 
 // ErrContainerNotFound is returned by FindContainer when no running container
-// matches the given project and service. Callers can use errors.Is to
+// matches the given snapshot. Callers can use errors.Is to
 // distinguish "not running" from other lookup failures.
 var ErrContainerNotFound = errors.New("no running container found")
 
-// FindContainer locates a running container by its Compose project and service labels.
+// FindContainer locates the running container a snapshot was taken from.
 // Returns ErrContainerNotFound if nothing matches, or an error if multiple containers match.
-func (c *Client) FindContainer(ctx context.Context, project, service string) (*ContainerInfo, error) {
-	containers, err := c.DiscoverContainers(ctx)
+func (c *Client) FindContainer(ctx context.Context, id snapshot.Identity) (*ContainerInfo, error) {
+	inv, err := c.Inventory(ctx)
 	if err != nil {
 		return nil, err
 	}
 
 	var matches []ContainerInfo
-	for _, ctr := range containers {
-		if ctr.Project == project && (ctr.Service == service || ctr.Name == service) {
+	for _, ctr := range inv.Running {
+		if id.BelongsTo(ctr.Project, ctr.Service, ctr.Name) {
 			matches = append(matches, ctr)
 		}
 	}
 
 	switch len(matches) {
 	case 0:
-		return nil, fmt.Errorf("%w for project=%q service=%q", ErrContainerNotFound, project, service)
+		return nil, fmt.Errorf("%w for project=%q service=%q", ErrContainerNotFound, id.Project, id.Service)
 	case 1:
 		return &matches[0], nil
 	default:
-		return nil, fmt.Errorf("multiple containers match project=%q service=%q — cannot determine restore target", project, service)
+		return nil, fmt.Errorf("multiple containers match project=%q service=%q — cannot determine restore target", id.Project, id.Service)
 	}
 }
-
-// --- helpers ---
 
 func parseEnvSlice(envSlice []string) map[string]string {
 	m := make(map[string]string, len(envSlice))
@@ -277,42 +310,4 @@ func parseEnvSlice(envSlice []string) map[string]string {
 		}
 	}
 	return m
-}
-
-func labelBool(labels map[string]string, key string, def bool) bool {
-	v, ok := labels[key]
-	if !ok {
-		return def
-	}
-	v = strings.ToLower(strings.TrimSpace(v))
-	return v == "true" || v == "1" || v == "yes"
-}
-
-// labelDuration parses a Go duration label. A missing label returns def; an
-// invalid or non-positive value is logged and falls back to def rather than
-// failing discovery for the whole run over one typo.
-func labelDuration(labels map[string]string, key string, def time.Duration) time.Duration {
-	v, ok := labels[key]
-	if !ok {
-		return def
-	}
-	d, err := time.ParseDuration(strings.TrimSpace(v))
-	if err != nil || d <= 0 {
-		log.Warn().Str("label", key).Str("value", v).Dur("default", def).
-			Msg("invalid duration label, using default")
-		return def
-	}
-	return d
-}
-
-func splitComma(s string) []string {
-	parts := strings.Split(s, ",")
-	var result []string
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p != "" {
-			result = append(result, p)
-		}
-	}
-	return result
 }

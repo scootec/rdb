@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strings"
@@ -18,10 +19,11 @@ import (
 	"github.com/scootec/rdb/internal/backup"
 	"github.com/scootec/rdb/internal/config"
 	"github.com/scootec/rdb/internal/docker"
-	"github.com/scootec/rdb/internal/health"
+	"github.com/scootec/rdb/internal/jobs"
 	"github.com/scootec/rdb/internal/restic"
 	"github.com/scootec/rdb/internal/restore"
 	"github.com/scootec/rdb/internal/scheduler"
+	"github.com/scootec/rdb/internal/snapshot"
 )
 
 func main() {
@@ -29,47 +31,62 @@ func main() {
 	log.Logger = log.Output(zerolog.ConsoleWriter{Out: os.Stderr})
 
 	if len(os.Args) < 2 {
-		printUsage()
+		printUsage(os.Stderr)
 		os.Exit(1)
 	}
 
 	cmd := os.Args[1]
 
-	// "snapshots" and "maintenance" don't need full config validation,
-	// but most commands do. Load config for all commands.
-	cfg, err := config.Load()
-	if err != nil && cmd != "help" {
-		log.Fatal().Err(err).Msg("configuration error")
-	}
-
-	if cfg != nil {
-		setupLogging(cfg.LogLevel)
-	}
-
+	// Help and unknown commands are settled before the configuration is
+	// loaded, so neither needs any.
 	switch cmd {
-	case "run":
-		runScheduler(cfg)
-	case "backup":
-		runBackup(cfg)
-	case "status":
-		runStatus(cfg)
-	case "snapshots":
-		runSnapshots(cfg)
-	case "restore":
-		runRestore(cfg)
-	case "maintenance":
-		runMaintenance(cfg)
-	case "health":
-		runHealth(cfg)
-	default:
+	case "help", "--help", "-h":
+		printUsage(os.Stdout)
+		return
+	}
+	run, ok := commands[cmd]
+	if !ok {
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", cmd)
-		printUsage()
+		printUsage(os.Stderr)
 		os.Exit(1)
 	}
+
+	// Only restore takes arguments. Ignoring them elsewhere would turn a
+	// request for help such as "rdb backup --help" into a real backup.
+	if cmd != "restore" && len(os.Args) > 2 {
+		fmt.Fprintf(os.Stderr, "unexpected argument %q: %s takes no arguments\n\n", os.Args[2], cmd)
+		printUsage(os.Stderr)
+		os.Exit(1)
+	}
+
+	// Every command requires a complete, valid configuration.
+	cfg, err := config.Load()
+	if err != nil {
+		log.Fatal().Err(err).Msg("configuration error")
+	}
+	setupLogging(cfg.LogLevel)
+
+	// "restic unlock" sends SIGHUP to the PID recorded in a lock to see if it
+	// is alive. After a container restart that PID can match one of rdb's own
+	// threads, and an unhandled SIGHUP would kill rdb.
+	signal.Ignore(syscall.SIGHUP)
+
+	run(cfg)
 }
 
-func printUsage() {
-	fmt.Fprintln(os.Stderr, `Usage: rdb <command>
+// commands maps each command name to its implementation.
+var commands = map[string]func(*config.Config){
+	"run":         runScheduler,
+	"backup":      runBackup,
+	"status":      runStatus,
+	"snapshots":   runSnapshots,
+	"restore":     runRestore,
+	"maintenance": runMaintenance,
+	"health":      runHealth,
+}
+
+func printUsage(w io.Writer) {
+	fmt.Fprintln(w, `Usage: rdb <command>
 
 Commands:
   run          Start the cron scheduler: backups, retention, maintenance (default container entrypoint)
@@ -78,7 +95,8 @@ Commands:
   snapshots    List restic snapshots
   restore      Restore a snapshot (use 'rdb snapshots' to find IDs)
   maintenance  Run forget + prune + check immediately
-  health       Exit non-zero if the last run failed or is overdue (used by Docker HEALTHCHECK)`)
+  health       Exit non-zero if the last run failed or is overdue (used by Docker HEALTHCHECK)
+  help         Show this help`)
 }
 
 func setupLogging(level string) {
@@ -100,18 +118,6 @@ func buildDeps(cfg *config.Config) (*docker.Client, *restic.Runner, *backup.Orch
 	return dc, rc, orch, nil
 }
 
-func retentionPolicy(cfg *config.Config) restic.RetentionPolicy {
-	return restic.RetentionPolicy{
-		Daily:   cfg.KeepDaily,
-		Weekly:  cfg.KeepWeekly,
-		Monthly: cfg.KeepMonthly,
-		Yearly:  cfg.KeepYearly,
-		Last:    cfg.KeepLast,
-		Hourly:  cfg.KeepHourly,
-		Within:  cfg.KeepWithin,
-	}
-}
-
 func runScheduler(cfg *config.Config) {
 	dc, rc, orch, err := buildDeps(cfg)
 	if err != nil {
@@ -125,67 +131,17 @@ func runScheduler(cfg *config.Config) {
 		}
 	}
 
-	policy := retentionPolicy(cfg)
-
-	jobs := []scheduler.Job{
-		{
-			Name:     "backup",
-			Schedule: cfg.CronSchedule,
-			Timeout:  cfg.BackupTimeout,
-			Fn: reported(cfg.StateFile, "backup", health.NewPinger(cfg.HealthcheckURL), func(ctx context.Context) error {
-				if err := orch.Run(ctx); err != nil {
-					return err
-				}
-				log.Info().Msg("applying retention policy")
-				return rc.Forget(ctx, policy)
-			}),
-		},
-	}
-	scheduled := []string{"backup"}
-
-	if cfg.MaintenanceEnabled() {
-		jobs = append(jobs, scheduler.Job{
-			Name:     "maintenance",
-			Schedule: cfg.MaintenanceCron,
-			Timeout:  cfg.MaintenanceTimeout,
-			Fn: reported(cfg.StateFile, "maintenance", health.NewPinger(cfg.MaintenanceHealthcheckURL), func(ctx context.Context) error {
-				if err := rc.Prune(ctx); err != nil {
-					return err
-				}
-				return rc.Check(ctx)
-			}),
-		})
-		scheduled = append(scheduled, "maintenance")
-	} else {
+	if !cfg.MaintenanceEnabled() {
 		log.Warn().Msg("scheduled maintenance disabled (RDB_MAINTENANCE_CRON is empty or 'off') — run 'rdb maintenance' manually to prune and check the repository")
 	}
 
-	if err := health.MarkPending(cfg.StateFile, time.Now(), scheduled...); err != nil {
+	if err := jobs.MarkPending(cfg, time.Now()); err != nil {
 		log.Warn().Err(err).Str("path", cfg.StateFile).Msg("failed to write health state file")
 	}
 
-	if err := scheduler.Run(jobs, scheduler.Options{ShutdownGrace: cfg.ShutdownTimeout, Location: cfg.Location}); err != nil {
+	if err := scheduler.Run(jobs.Scheduled(cfg, orch.Run, rc), scheduler.Options{ShutdownGrace: cfg.ShutdownTimeout, Location: cfg.Location}); err != nil {
 		log.Fatal().Err(err).Msg("scheduler error")
 	}
-}
-
-// reported wraps a job function so that its outcome is written to the health
-// state file and pinged to the configured healthcheck URL after every run.
-func reported(stateFile, job string, pinger *health.Pinger, fn scheduler.RunFunc) scheduler.RunFunc {
-	return func(ctx context.Context) error {
-		err := fn(ctx)
-		report(stateFile, job, pinger, err)
-		return err
-	}
-}
-
-// report records a run's outcome and pings the healthcheck URL. Reporting
-// problems are logged but never affect the run result.
-func report(stateFile, job string, pinger *health.Pinger, runErr error) {
-	if err := health.Record(stateFile, job, runErr, time.Now()); err != nil {
-		log.Warn().Err(err).Str("path", stateFile).Msg("failed to write health state file")
-	}
-	pinger.Ping(job, runErr)
 }
 
 func runBackup(cfg *config.Config) {
@@ -199,22 +155,9 @@ func runBackup(cfg *config.Config) {
 	// partial-snapshot cleanup still gets a chance to run.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	if cfg.BackupTimeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, cfg.BackupTimeout)
-		defer cancel()
-	}
 
-	if !cfg.SkipInit {
-		if err := rc.InitRepo(ctx); err != nil {
-			log.Fatal().Err(err).Msg("failed to initialise restic repository")
-		}
-	}
-
-	runErr := orch.Run(ctx)
-	report(cfg.StateFile, "backup", health.NewPinger(cfg.HealthcheckURL), runErr)
-	if runErr != nil {
-		log.Fatal().Err(runErr).Msg("backup failed")
+	if err := jobs.RunBackup(ctx, cfg, orch.Run, rc); err != nil {
+		log.Fatal().Err(err).Msg("backup failed")
 	}
 	log.Info().Msg("backup complete")
 }
@@ -247,13 +190,22 @@ func runSnapshots(cfg *config.Config) {
 		return
 	}
 
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "ID\tTime\tType\tProject\tService\tPath")
-	fmt.Fprintln(w, "--\t----\t----\t-------\t-------\t----")
+	printSnapshots(os.Stdout, snaps, cfg.Location)
+}
+
+// printSnapshots writes a table of snapshots. State is the last column so that
+// the others keep their position, and is empty unless there is something wrong
+// with the snapshot.
+func printSnapshots(out io.Writer, snaps []restic.Snapshot, loc *time.Location) {
+	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "ID\tTime\tType\tProject\tService\tPath\tState")
+	fmt.Fprintln(w, "--\t----\t----\t-------\t-------\t----\t-----")
 	for _, snap := range snaps {
-		snapType := snapshotType(snap)
-		project := tagValue(snap, "project")
-		service := tagValue(snap, "service")
+		id := snapshot.Parse(snap.Tags)
+		snapType := string(id.Kind)
+		if snapType == "" {
+			snapType = "unknown"
+		}
 		path := ""
 		if len(snap.Paths) > 0 {
 			path = snap.Paths[0]
@@ -261,30 +213,15 @@ func runSnapshots(cfg *config.Config) {
 		t, err := time.Parse(time.RFC3339Nano, snap.Time)
 		timeStr := snap.Time
 		if err == nil {
-			timeStr = t.In(cfg.Location).Format("2006-01-02 15:04")
+			timeStr = t.In(loc).Format("2006-01-02 15:04")
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", snap.ShortID, timeStr, snapType, project, service, path)
+		state := ""
+		if id.Incomplete {
+			state = "incomplete"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", snap.ShortID, timeStr, snapType, id.Project, id.Service, path, state)
 	}
 	w.Flush()
-}
-
-func snapshotType(snap restic.Snapshot) string {
-	for _, tag := range snap.Tags {
-		switch tag {
-		case "volume", "postgres", "mysql", "mariadb":
-			return tag
-		}
-	}
-	return "unknown"
-}
-
-func tagValue(snap restic.Snapshot, prefix string) string {
-	for _, t := range snap.Tags {
-		if strings.HasPrefix(t, prefix+":") {
-			return strings.TrimPrefix(t, prefix+":")
-		}
-	}
-	return ""
 }
 
 const restoreUsage = "Usage: rdb restore <snapshot-id> [--output <path>] [--stop] [--force]"
@@ -310,6 +247,10 @@ func runRestore(cfg *config.Config) {
 	// --stop is still restarted.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	// A killed prune leaves an exclusive lock that would block the restore.
+	if err := rc.Unlock(ctx); err != nil {
+		log.Warn().Err(err).Msg("could not remove stale repository locks")
+	}
 	if err := restorer.Restore(ctx, opts); err != nil {
 		log.Fatal().Err(err).Msg("restore failed")
 	}
@@ -359,42 +300,16 @@ func runMaintenance(cfg *config.Config) {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
-	runErr := maintain(ctx, rc, cfg)
-	report(cfg.StateFile, "maintenance", health.NewPinger(cfg.MaintenanceHealthcheckURL), runErr)
-	if runErr != nil {
-		log.Fatal().Err(runErr).Msg("maintenance failed")
+	if err := jobs.RunMaintenance(ctx, cfg, rc); err != nil {
+		log.Fatal().Err(err).Msg("maintenance failed")
 	}
 	log.Info().Msg("maintenance complete")
-}
-
-func maintain(ctx context.Context, rc *restic.Runner, cfg *config.Config) error {
-	if err := rc.Forget(ctx, retentionPolicy(cfg)); err != nil {
-		return fmt.Errorf("forget failed: %w", err)
-	}
-	if err := rc.Prune(ctx); err != nil {
-		return fmt.Errorf("prune failed: %w", err)
-	}
-	if err := rc.Check(ctx); err != nil {
-		return fmt.Errorf("check failed: %w", err)
-	}
-	return nil
 }
 
 // runHealth backs the Docker HEALTHCHECK: exit 0 when the last runs succeeded
 // and are not overdue, exit 1 otherwise.
 func runHealth(cfg *config.Config) {
-	state, err := health.ReadState(cfg.StateFile)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "unhealthy: no run state at %s (scheduler not running?): %v\n", cfg.StateFile, err)
-		os.Exit(1)
-	}
-
-	schedules := map[string]string{"backup": cfg.CronSchedule}
-	if cfg.MaintenanceEnabled() {
-		schedules["maintenance"] = cfg.MaintenanceCron
-	}
-
-	if err := health.Evaluate(state, schedules, cfg.HealthGrace, time.Now().In(cfg.Location)); err != nil {
+	if err := jobs.CheckHealth(cfg, time.Now()); err != nil {
 		fmt.Fprintf(os.Stderr, "unhealthy: %v\n", err)
 		os.Exit(1)
 	}

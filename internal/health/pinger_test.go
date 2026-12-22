@@ -11,6 +11,7 @@ import (
 type ping struct {
 	method string
 	path   string
+	query  string
 	body   string
 }
 
@@ -19,7 +20,7 @@ func pingServer(t *testing.T) (*httptest.Server, *[]ping) {
 	var pings []ping
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		pings = append(pings, ping{method: r.Method, path: r.URL.Path, body: string(body)})
+		pings = append(pings, ping{method: r.Method, path: r.URL.EscapedPath(), query: r.URL.RawQuery, body: string(body)})
 		w.WriteHeader(http.StatusOK)
 	}))
 	t.Cleanup(srv.Close)
@@ -69,6 +70,45 @@ func TestPingTrailingSlashNormalised(t *testing.T) {
 	}
 	if got := (*pings)[0].path; got != "/ping/uuid-1234/fail" {
 		t.Errorf("failure ping path = %q, want /ping/uuid-1234/fail", got)
+	}
+}
+
+func TestPingKeepsQuery(t *testing.T) {
+	tests := []struct {
+		name     string
+		url      string
+		err      error
+		wantPath string
+	}{
+		{"success", "/ping/key/slug?create=1", nil, "/ping/key/slug"},
+		{"success keeps slash before query", "/ping/key/slug/?create=1", nil, "/ping/key/slug/"},
+		{"failure", "/ping/key/slug?create=1", errors.New("boom"), "/ping/key/slug/fail"},
+		{"failure with slash before query", "/ping/key/slug/?create=1", errors.New("boom"), "/ping/key/slug/fail"},
+		{"failure keeps escaped path", "/ping/a%2Fb?create=1", errors.New("boom"), "/ping/a%2Fb/fail"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, pings := pingServer(t)
+			NewPinger(srv.URL+tt.url).Ping("backup", tt.err)
+
+			if len(*pings) != 1 {
+				t.Fatalf("got %d pings, want 1", len(*pings))
+			}
+			got := (*pings)[0]
+			if got.path != tt.wantPath || got.query != "create=1" {
+				t.Errorf("ping = %s?%s, want %s?create=1", got.path, got.query, tt.wantPath)
+			}
+		})
+	}
+}
+
+// A malformed URL is logged like any other failed ping.
+func TestPingMalformedURLDoesNotPanic(t *testing.T) {
+	for _, url := range []string{"http://[::1", "://", "?", "/", "not a url", "http://host/%zz?create=1"} {
+		p := NewPinger(url)
+		p.Ping("backup", nil)
+		p.Ping("backup", errors.New("boom"))
 	}
 }
 

@@ -1,11 +1,15 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/robfig/cron/v3"
+	"github.com/rs/zerolog"
 )
 
 // Config holds all configuration parsed from environment variables.
@@ -37,9 +41,8 @@ type Config struct {
 	LogLevel string
 
 	// Backup behaviour
-	IncludeProjectName bool
-	ExcludeBindMounts  bool
-	SkipInit           bool
+	ExcludeBindMounts bool
+	SkipInit          bool
 	// ResticHostname is recorded as the snapshot hostname on backups so that
 	// parent-snapshot selection survives container recreations.
 	ResticHostname string
@@ -55,7 +58,7 @@ type Config struct {
 
 	// Health reporting. HealthcheckURL is pinged after each backup run and
 	// MaintenanceHealthcheckURL after each maintenance run, both with
-	// healthchecks.io semantics (success to the URL, failures to <url>/fail).
+	// healthchecks.io semantics (success to the URL, failures to its path + /fail).
 	HealthcheckURL            string
 	MaintenanceHealthcheckURL string
 	// StateFile records the outcome of the last runs for `rdb health`.
@@ -66,48 +69,59 @@ type Config struct {
 	HealthGrace time.Duration
 }
 
-// Load reads configuration from environment variables and returns a validated Config.
+// Load reads configuration from environment variables and returns a validated
+// Config. A value that cannot be used is an error rather than a silent fall
+// back to the default, and all problems are reported together so they can be
+// fixed in one go. Unset and empty variables take their default.
 func Load() (*Config, error) {
+	var env envParser
 	cfg := &Config{
 		ResticRepository:   os.Getenv("RESTIC_REPOSITORY"),
 		ResticPassword:     os.Getenv("RESTIC_PASSWORD"),
 		CronSchedule:       envOrDefault("RDB_CRON_SCHEDULE", "0 2 * * *"),
 		MaintenanceCron:    envAllowEmpty("RDB_MAINTENANCE_CRON", "0 4 * * 0"),
-		BackupTimeout:      envDuration("RDB_BACKUP_TIMEOUT", 2*time.Hour),
-		MaintenanceTimeout: envDuration("RDB_MAINTENANCE_TIMEOUT", 12*time.Hour),
-		ShutdownTimeout:    envDuration("RDB_SHUTDOWN_TIMEOUT", 5*time.Minute),
+		BackupTimeout:      env.duration("RDB_BACKUP_TIMEOUT", 2*time.Hour),
+		MaintenanceTimeout: env.duration("RDB_MAINTENANCE_TIMEOUT", 12*time.Hour),
+		ShutdownTimeout:    env.duration("RDB_SHUTDOWN_TIMEOUT", 5*time.Minute),
 		ResticHostname:     envOrDefault("RDB_RESTIC_HOSTNAME", "rdb"),
-		LogLevel:           envOrDefault("RDB_LOG_LEVEL", "info"),
-		IncludeProjectName: envBool("RDB_INCLUDE_PROJECT_NAME", false),
-		ExcludeBindMounts:  envBool("RDB_EXCLUDE_BIND_MOUNTS", false),
-		SkipInit:           envBool("RDB_SKIP_INIT", false),
-		KeepDaily:          envInt("RESTIC_KEEP_DAILY", 7),
-		KeepWeekly:         envInt("RESTIC_KEEP_WEEKLY", 4),
-		KeepMonthly:        envInt("RESTIC_KEEP_MONTHLY", 12),
-		KeepYearly:         envInt("RESTIC_KEEP_YEARLY", 3),
-		KeepLast:           envInt("RESTIC_KEEP_LAST", 0),
-		KeepHourly:         envInt("RESTIC_KEEP_HOURLY", 0),
+		LogLevel:           env.logLevel("RDB_LOG_LEVEL", "info"),
+		ExcludeBindMounts:  env.bool("RDB_EXCLUDE_BIND_MOUNTS", false),
+		SkipInit:           env.bool("RDB_SKIP_INIT", false),
+		KeepDaily:          env.count("RESTIC_KEEP_DAILY", 7),
+		KeepWeekly:         env.count("RESTIC_KEEP_WEEKLY", 4),
+		KeepMonthly:        env.count("RESTIC_KEEP_MONTHLY", 12),
+		KeepYearly:         env.count("RESTIC_KEEP_YEARLY", 3),
+		KeepLast:           env.int("RESTIC_KEEP_LAST", 0),
+		KeepHourly:         env.int("RESTIC_KEEP_HOURLY", 0),
 		KeepWithin:         envOrDefault("RESTIC_KEEP_WITHIN", ""),
 
 		HealthcheckURL:            os.Getenv("RDB_HEALTHCHECK_URL"),
 		MaintenanceHealthcheckURL: os.Getenv("RDB_MAINTENANCE_HEALTHCHECK_URL"),
 		StateFile:                 envOrDefault("RDB_STATE_FILE", "/tmp/rdb-status"),
-		HealthGrace:               envDuration("RDB_HEALTH_GRACE", time.Hour),
+		HealthGrace:               env.duration("RDB_HEALTH_GRACE", time.Hour),
 	}
 
 	loc, err := loadLocation()
 	if err != nil {
-		return nil, err
+		env.problems = append(env.problems, err.Error())
 	}
 	cfg.Location = loc
 
-	if cfg.ResticRepository == "" {
-		return nil, fmt.Errorf("RESTIC_REPOSITORY is required")
-	}
-	if cfg.ResticPassword == "" {
-		return nil, fmt.Errorf("RESTIC_PASSWORD is required")
+	env.checkCron("RDB_CRON_SCHEDULE", cfg.CronSchedule, "")
+	if cfg.MaintenanceEnabled() {
+		env.checkCron("RDB_MAINTENANCE_CRON", cfg.MaintenanceCron, `, or "off" to disable`)
 	}
 
+	if cfg.ResticRepository == "" {
+		env.problems = append(env.problems, "RESTIC_REPOSITORY is required")
+	}
+	if cfg.ResticPassword == "" {
+		env.problems = append(env.problems, "RESTIC_PASSWORD is required")
+	}
+
+	if len(env.problems) > 0 {
+		return nil, errors.New(strings.Join(env.problems, "; "))
+	}
 	return cfg, nil
 }
 
@@ -160,38 +174,99 @@ func envOrDefault(key, def string) string {
 	return def
 }
 
-func envBool(key string, def bool) bool {
-	v := os.Getenv(key)
-	if v == "" {
+// envParser reads typed environment variables, collecting a problem for each
+// value it cannot use so that Load can report them all at once.
+type envParser struct {
+	problems []string
+}
+
+func (p *envParser) invalid(key, value, accepted string) {
+	p.problems = append(p.problems, fmt.Sprintf("%s: invalid value %q (use %s)", key, value, accepted))
+}
+
+func (p *envParser) bool(key string, def bool) bool {
+	raw := os.Getenv(key)
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "":
 		return def
+	case "yes", "on":
+		return true
+	case "no", "off":
+		return false
 	}
 	b, err := strconv.ParseBool(v)
 	if err != nil {
+		p.invalid(key, raw, "true/false, yes/no, on/off or 1/0")
 		return def
 	}
 	return b
 }
 
-func envDuration(key string, def time.Duration) time.Duration {
-	v := os.Getenv(key)
+func (p *envParser) duration(key string, def time.Duration) time.Duration {
+	raw := os.Getenv(key)
+	v := strings.TrimSpace(raw)
 	if v == "" {
 		return def
 	}
 	d, err := time.ParseDuration(v)
-	if err != nil {
+	if err != nil || d < 0 {
+		p.invalid(key, raw, "a duration of 0 or more with a unit, such as 90s, 45m or 2h")
 		return def
 	}
 	return d
 }
 
-func envInt(key string, def int) int {
-	v := os.Getenv(key)
+func (p *envParser) int(key string, def int) int {
+	raw := os.Getenv(key)
+	v := strings.TrimSpace(raw)
 	if v == "" {
 		return def
 	}
 	n, err := strconv.Atoi(v)
 	if err != nil {
+		p.invalid(key, raw, "a whole number, such as 7")
 		return def
 	}
 	return n
+}
+
+// count is int for the --keep-* options that are always passed to restic,
+// which rejects negative values and would fail every forget. The options that
+// are only passed when positive use int: a negative value there means off.
+func (p *envParser) count(key string, def int) int {
+	n := p.int(key, def)
+	if n < 0 {
+		p.invalid(key, os.Getenv(key), "a whole number of 0 or more")
+		return def
+	}
+	return n
+}
+
+func (p *envParser) logLevel(key, def string) string {
+	raw := os.Getenv(key)
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return def
+	}
+	if _, err := zerolog.ParseLevel(v); err != nil {
+		p.invalid(key, raw, "trace, debug, info, warn, error, fatal, panic or disabled")
+		return def
+	}
+	return v
+}
+
+// checkCron records a problem if spec is not a schedule the scheduler accepts.
+// alternative is appended to the description of what is accepted.
+func (p *envParser) checkCron(key, spec, alternative string) {
+	var err error
+	if (strings.HasPrefix(spec, "TZ=") || strings.HasPrefix(spec, "CRON_TZ=")) && !strings.Contains(spec, " ") {
+		// cron.ParseStandard panics on a time zone with nothing after it.
+		err = errors.New("no schedule after the time zone")
+	} else {
+		_, err = cron.ParseStandard(spec)
+	}
+	if err != nil {
+		p.invalid(key, spec, fmt.Sprintf("a 5-field cron schedule such as \"0 2 * * *\"%s: %v", alternative, err))
+	}
 }

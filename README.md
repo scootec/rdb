@@ -9,6 +9,7 @@ Automated [restic](https://restic.net) backups for Docker Compose environments. 
 services:
   rdb:
     image: ghcr.io/scootec/rdb:latest
+    stop_grace_period: 8m # lets a running backup finish, see "Scheduler lifecycle"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - /var/lib/docker/volumes:/var/lib/docker/volumes:ro
@@ -55,6 +56,10 @@ rdb initialises the repository on first run, backs up on the configured schedule
 | `rdb.post-backup` | shell command | Run this command inside the container after backing it up |
 | `rdb.post-backup.timeout` | Go duration | Time limit for the post-backup script (default `15m`) |
 
+Boolean labels accept `true`/`false`, `yes`/`no`, `on`/`off` and `1`/`0`. Include and exclude paths are case-sensitive; a trailing slash is ignored. To leave a container out on purpose, set its backup labels to `false`.
+
+Mistakes fail the container's backup instead of being ignored: an unknown `rdb.*` label, an unrecognised boolean, labels that enable nothing, an `rdb.volumes.include` entry where nothing is mounted, or `rdb.volumes` with no mount left to back up. Whatever is validly configured is still backed up. `rdb status` shows these problems without running a backup.
+
 ## Environment variables
 
 | Variable | Default | Description |
@@ -66,9 +71,9 @@ rdb initialises the repository on first run, backs up on the configured schedule
 | `TZ` | system zone (UTC in the image) | IANA time zone the cron schedules run in, e.g. `Australia/Sydney` (see [Time zone](#time-zone)) |
 | `RDB_BACKUP_TIMEOUT` | `2h` | Maximum duration of a single scheduled backup run (Go duration). A run that exceeds it is aborted so a hung dump cannot block future backups. `0` disables the limit |
 | `RDB_MAINTENANCE_TIMEOUT` | `12h` | Maximum duration of a single scheduled maintenance run (prune + check, Go duration). Prune and check of a large remote repository can take hours, so this is separate from and longer than the backup timeout. `0` disables the limit |
-| `RDB_SHUTDOWN_TIMEOUT` | `5m` | On SIGTERM/SIGINT, how long an in-flight run may keep going before it is aborted (see [Scheduler lifecycle](#scheduler-lifecycle)) |
+| `RDB_SHUTDOWN_TIMEOUT` | `5m` | On SIGTERM/SIGINT, how long an in-flight run may keep going before it is aborted (Go duration, see [Scheduler lifecycle](#scheduler-lifecycle)). `0` aborts it immediately |
 | `RDB_RESTIC_HOSTNAME` | `rdb` | Stable hostname recorded on snapshots (see [Retention and maintenance](#retention-and-maintenance)) |
-| `RDB_LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, `error` |
+| `RDB_LOG_LEVEL` | `info` | Log level: `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `panic` or `disabled` |
 | `RDB_EXCLUDE_BIND_MOUNTS` | `false` | Skip host bind mounts during volume backup |
 | `RDB_SKIP_INIT` | `false` | Skip automatic repository initialisation |
 | `RESTIC_KEEP_DAILY` | `7` | Daily snapshots to keep |
@@ -85,6 +90,17 @@ rdb initialises the repository on first run, backs up on the configured schedule
 
 All backend credentials recognised by restic (`AWS_*`, `B2_*`, `AZURE_*`, `GOOGLE_*`, etc.) are passed through automatically.
 
+### Invalid values
+
+rdb refuses to start when a setting is invalid, rather than ignoring it and using the default. The error lists every invalid variable with its value and what is accepted. This applies to all commands, including `rdb health` and `rdb restore`. An unset or empty variable uses its default, except that an empty `RDB_MAINTENANCE_CRON` disables maintenance and an empty `TZ` means UTC.
+
+- **Booleans** accept `true`/`false`, `yes`/`no`, `on`/`off` and `1`/`0`, in any case.
+- **Durations** (the timeouts and `RDB_HEALTH_GRACE`) need a unit, such as `90s`, `45m` or `2h`, and cannot be negative. `0` needs no unit.
+- **`RESTIC_KEEP_*` counts** are whole numbers, so `30d` is an error. `RESTIC_KEEP_DAILY`, `_WEEKLY`, `_MONTHLY` and `_YEARLY` cannot be negative; for `RESTIC_KEEP_LAST` and `RESTIC_KEEP_HOURLY`, `0` or less means off.
+- **Schedules** are 5-field cron expressions, optionally prefixed with `CRON_TZ=<zone>`, or shorthands such as `@daily`.
+
+`RESTIC_KEEP_WITHIN`, the ping URLs and the repository settings are not checked at startup; a mistake there shows up when they are first used.
+
 ## Retention and maintenance
 
 With the default `rdb run` deployment:
@@ -92,7 +108,7 @@ With the default `rdb run` deployment:
 | What | When | Purpose |
 |---|---|---|
 | `restic backup` | `RDB_CRON_SCHEDULE` (default 02:00 daily) | Back up volumes and database dumps |
-| `restic forget` | after each successful scheduled backup cycle | Apply the `RESTIC_KEEP_*` retention policy |
+| `restic forget` | after each scheduled backup cycle, even if some containers failed | Apply the `RESTIC_KEEP_*` retention policy |
 | `restic prune` + `restic check` | `RDB_MAINTENANCE_CRON` (default 04:00 Sunday) | Reclaim space from forgotten snapshots and verify repository integrity |
 
 Backup and maintenance never run concurrently — restic maintenance takes exclusive repository locks, so if one job's tick fires while the other is still running, that tick is skipped and logged.
@@ -104,8 +120,17 @@ Notes on how retention is applied:
 - `forget` only considers snapshots tagged `rdb`, so foreign snapshots in a shared repository are never touched.
 - Snapshots are grouped with `--group-by paths,tags` instead of restic's default `(hostname, paths)`. The container's hostname changes on every recreation, which would fragment retention groups and keep old groups' snapshots forever.
 - Backups record a stable hostname (`RDB_RESTIC_HOSTNAME`, default `rdb`) so restic's parent-snapshot selection keeps volume backups incremental across container recreations.
+- If some files of a volume cannot be read, the backup fails, and the snapshot of the remaining files is tagged `incomplete`. Retention treats these snapshots as a separate group, so they never push out complete ones. `rdb snapshots` shows them in the `State` column, and the error and the log name the files.
 
 `rdb maintenance` runs forget + prune + check once, immediately, regardless of these schedules.
+
+Retention also runs when some containers failed to back up, so one stopped container does not stop cleanup for the others; the run is still reported as failed. The policy counts existing snapshots, not calendar days, so a container that is not being backed up keeps the snapshots the policy already retains. Retention is skipped when the run was cancelled or timed out. A manual `rdb backup` never applies retention.
+
+### Stale locks
+
+A restic process that is killed leaves a lock in the repository. Before each backup, maintenance run and restore, rdb runs `restic unlock`, which removes only locks restic considers stale: older than 30 minutes, or left by a dead process on the same hostname. Recreating the container changes its hostname, so a lock left by the old container can block retention and maintenance for up to 30 minutes. If you are certain nothing else is using the repository, `docker exec rdb restic unlock --remove-all` clears it immediately. Commands that find the repository locked wait up to 2 minutes before failing.
+
+If several machines or containers use the same repository, each needs its own container hostname: do not set the same `hostname:` for them, and do not run rdb with `network_mode: host`. Restic takes a lock from its own hostname as stale when it cannot see the process that holds it, so rdb could remove a lock that is still in use. `RDB_RESTIC_HOSTNAME` has no influence on locks.
 
 ## Time zone
 
@@ -128,14 +153,14 @@ Avoid scheduling jobs inside the daylight-saving transition window (typically 01
 Three guards keep the scheduler predictable under long or hung runs:
 
 - **No overlap.** A run that outlasts its schedule interval (large volume, slow remote, restic waiting on a lock) never overlaps the next tick — the tick is skipped and logged instead. This applies both to a job overlapping itself and to backup vs. maintenance.
-- **Run timeout.** Each scheduled backup run is bounded by `RDB_BACKUP_TIMEOUT` (default `2h`), and each maintenance run by `RDB_MAINTENANCE_TIMEOUT` (default `12h`). When it expires the run's context is cancelled: hung database dumps are unblocked by closing the Docker connection, restic receives SIGINT (so it releases its repository locks) and is killed if it ignores it. A snapshot committed from a dump that was cut off mid-stream is deleted, or tagged `partial` if deletion fails, exactly as for any other failed dump. Without a timeout, a dump hung on a locked table plus overlap protection would silently stop all future backups.
-- **Graceful shutdown.** On SIGTERM/SIGINT (e.g. `docker compose down` or an image upgrade) the scheduler stops firing new ticks and waits up to `RDB_SHUTDOWN_TIMEOUT` (default `5m`) for an in-flight run to finish, so restic is not killed mid-backup. If the run is still going after the grace period — or a second signal arrives — it is aborted as above and rdb exits. Give the container a `stop_grace_period` slightly larger than `RDB_SHUTDOWN_TIMEOUT`, otherwise Docker sends SIGKILL first:
+- **Run timeout.** Each scheduled backup run is bounded by `RDB_BACKUP_TIMEOUT` (default `2h`), and each maintenance run by `RDB_MAINTENANCE_TIMEOUT` (default `12h`). When it expires the run's context is cancelled: hung database dumps are unblocked by closing the Docker connection, restic receives SIGINT (so it releases its repository locks) and is killed if it ignores it. When a dump fails or is cut off, restic is stopped before it commits a snapshot. If a snapshot was committed all the same, it is deleted, or tagged `partial` if deletion fails. Without a timeout, a dump hung on a locked table plus overlap protection would silently stop all future backups.
+- **Graceful shutdown.** On SIGTERM/SIGINT (e.g. `docker compose down` or an image upgrade) the scheduler stops firing new ticks and waits up to `RDB_SHUTDOWN_TIMEOUT` (default `5m`) for an in-flight run to finish, so restic is not killed mid-backup. If the run is still going after the grace period — or a second signal arrives — it is aborted as above and rdb exits. An aborted run gets up to 2½ minutes to clean up, which includes starting a container again that was stopped for its volume backup, and running its post-backup script. A script that takes longer than that is cut off. Give the container a `stop_grace_period` that covers both, about 3 minutes more than `RDB_SHUTDOWN_TIMEOUT`, otherwise Docker sends SIGKILL first and can leave that container down. Docker only waits this long when a run is in progress:
 
 ```yaml
 services:
   rdb:
     image: ghcr.io/scootec/rdb:latest
-    stop_grace_period: 5m30s
+    stop_grace_period: 8m
 ```
 
 ## Health monitoring
@@ -144,12 +169,14 @@ Backup systems fail silently: a crashed scheduler or a misconfigured credential 
 
 A backup run also counts as failed when it would otherwise back up less than you expect: when no containers with rdb labels are found at all (wrong Docker socket, labels lost when a stack was recreated), or when a labelled container is not running (exited, restarting, paused) and so could not be backed up. Remove a retired container (`docker rm`) rather than leaving it stopped, or its labels keep failing the run. Containers created by `docker compose run` are ignored.
 
+The error starts with the number of containers that failed, followed by each one's cause, shortened to about 3000 characters. The log has the full errors. A container that could not be started again after its volume backup also fails the run.
+
 ### Webhook pings (healthchecks.io compatible)
 
 Set `RDB_HEALTHCHECK_URL` to a check's ping URL and rdb notifies it after every backup run — scheduled or manual:
 
 - **Success**: HTTP `GET` to the URL.
-- **Failure**: HTTP `POST` to `<url>/fail` with the error summary as the request body, so the alert shows *what* failed.
+- **Failure**: HTTP `POST` to the URL with `/fail` appended to its path (any query, such as `?create=1`, is kept) with the error summary as the request body, so the alert shows *what* failed.
 
 This works with [healthchecks.io](https://healthchecks.io) hosted checks and with self-hosted Healthchecks instances alike — the URL is used as-is, so any scheme, host, port, and ping-path prefix works, including plain HTTP on a private network:
 
@@ -186,7 +213,9 @@ rdb reads credentials from the target container's environment variables — no s
 | MySQL | `MYSQL_ROOT_PASSWORD` (preferred), or `MYSQL_USER` + `MYSQL_PASSWORD` |
 | MariaDB | `MARIADB_ROOT_PASSWORD` (preferred), or `MARIADB_USER` + `MARIADB_PASSWORD` |
 
-Dumps are stored in restic as `/databases/<project>/<service>/all_databases.sql`.
+For MariaDB root, rdb tries the root password first and falls back to logging in without a password (unix-socket authentication, or a local root account without a password) if the server rejects it. Both the official image and the LinuxServer image therefore work.
+
+Dumps are stored in restic as `/databases/<project>/<service>/<type>/all_databases.sql`, where `<type>` is `postgres`, `mysql` or `mariadb`.
 
 ## Volume backup
 
@@ -231,7 +260,8 @@ How the scripts behave:
 - **Ordering.** The pre-backup script runs before everything else for that container —
   before database dumps and volume backups, and before `rdb.volumes.stop-during-backup`
   stops it. Database dumps run before the volume backup, so a container that is stopped
-  for its volume backup is dumped while it is still up. The post-backup script runs after
+  for its volume backup is dumped while it is still up. A failed dump or volume does
+  not keep the container's other backups from running. The post-backup script runs after
   all of the container's backups (and after a stopped container has been restarted).
 - **Failure.** A pre-backup script that exits non-zero **fails the container's backup and
   skips it** — backing up a stale export would silently masquerade as a good backup. A
@@ -255,6 +285,7 @@ rdb snapshots    List restic snapshots
 rdb restore      Restore a snapshot (see below)
 rdb maintenance  Run forget + prune + check immediately
 rdb health       Exit non-zero if the last run failed or is overdue (used by the image's HEALTHCHECK)
+rdb help         Show usage
 ```
 
 ## Restoring from backup
@@ -280,9 +311,10 @@ Volume restore writes files back to their original absolute paths inside the rdb
 Use `rdb snapshots` to list all snapshots with their IDs, types, and metadata:
 
 ```
-ID        Time              Type       Project    Service    Path
-abc123    2026-03-28 02:00  postgres   myapp      db         /databases/myapp/db/postgres/all_databases.sql
-def456    2026-03-28 02:00  volume     myapp      app        /var/lib/docker/volumes/myapp_app-data/_data
+ID      Time              Type      Project  Service  Path                                            State
+abc123  2026-03-28 02:00  postgres  myapp    db       /databases/myapp/db/postgres/all_databases.sql
+def456  2026-03-28 02:00  volume    myapp    app      /var/lib/docker/volumes/myapp_app-data/_data
+0a1b2c  2026-03-28 02:00  volume    myapp    files    /var/lib/docker/volumes/myapp_files/_data       incomplete
 ```
 
 ### Recommended restore order
@@ -317,6 +349,7 @@ Database dumps are created with clean/drop statements (`pg_dumpall --clean --if-
 - Every database, role, and table **present in the backup** is dropped and recreated, so those objects end up exactly in the backup state — no "already exists" or duplicate-key errors.
 - Objects created **after** the backup was taken (extra databases, roles, or tables that are not in the backup) are **not** removed. If you need a target that exactly matches the backup, restore into a fresh database container.
 - For PostgreSQL, statements affecting the role the restore connects as (`POSTGRES_USER`) are skipped — that role always already exists in the target, and PostgreSQL would reject dropping it. Its attributes are still applied via `ALTER ROLE`.
+- For MySQL and MariaDB, a restore as root ends with `FLUSH PRIVILEGES`, so restored accounts work straight away without restarting the server.
 
 The import fails loudly on the first unexpected SQL error instead of continuing with partial data.
 
@@ -324,17 +357,26 @@ Snapshots taken with older rdb versions (before clean/drop statements were added
 
 ### Volume restore safety
 
-Before restoring a volume, rdb checks whether the container that owns the volume is still running (located via the snapshot's project/service tags). Restoring under a running application or database corrupts data, so a restore against a running container is refused unless you pass one of:
+Restoring under a running application or database corrupts data. Before restoring a volume, rdb looks for every running, paused or restarting container that mounts it, or a path overlapping it, whatever its labels. If there are any, the restore is refused and names them, unless you pass one of:
 
 ```sh
-# Stop the container, restore, then restart it
+# Stop all of those containers, restore, then start them again
 docker exec rdb rdb restore <volume-snapshot-id> --stop
 
-# Restore anyway while the container keeps running (dangerous)
+# Restore anyway while they keep running (dangerous)
 docker exec rdb rdb restore <volume-snapshot-id> --force
 ```
 
-If the owning container simply isn't running (the normal disaster-recovery case), the restore proceeds without any flags. `--force` also bypasses failures to determine the container's state (for example when multiple containers match the snapshot's tags).
+If no running container uses the volume (the normal disaster-recovery case), the restore proceeds without any flags. With `--stop`:
+
+- If one container cannot be stopped, those already stopped are started again and nothing is restored.
+- A container that cannot be started again makes the command fail, even if the restore itself succeeded.
+- A paused container is running, not paused, afterwards.
+- Containers started with `--rm` are refused, because Docker deletes them when they stop.
+
+Read-only mounts do not count, nor do mounts of the whole host or of all Docker volumes, as used by management tools. A volume backed by a host directory (`driver_opts` with `o: bind`) and a bind mount of that directory count as the same files. rdb does not count itself; if it shares a network with another container (`network_mode: service:...`) and cannot tell which of the two it is, `--stop` refuses to stop either. `--force` also proceeds when Docker cannot be asked which containers are running.
+
+An `incomplete` snapshot can be restored, with a warning. Files that are not in it are left in place instead of being deleted, because they may only be missing from the snapshot.
 
 ### Dump to file
 

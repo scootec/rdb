@@ -11,9 +11,12 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/rs/zerolog/log"
+	"github.com/scootec/rdb/internal/snapshot"
 )
 
 // Snapshot represents a restic snapshot returned by "restic snapshots --json".
@@ -24,21 +27,6 @@ type Snapshot struct {
 	Paths    []string `json:"paths"`
 	Tags     []string `json:"tags"`
 	Hostname string   `json:"hostname"`
-}
-
-// TagPartial marks a snapshot created from a database dump that later
-// reported failure and could not be deleted. Such snapshots hold truncated
-// data and are excluded from listing and restore.
-const TagPartial = "partial"
-
-// HasTag reports whether the snapshot carries the given tag.
-func (s Snapshot) HasTag(tag string) bool {
-	for _, t := range s.Tags {
-		if t == tag {
-			return true
-		}
-	}
-	return false
 }
 
 // RetentionPolicy specifies how many snapshots to keep.
@@ -72,8 +60,8 @@ func New(hostname string) *Runner {
 var resticBinary = "restic"
 
 // interruptWaitDelay is how long a cancelled restic process gets to exit
-// after SIGINT before it is killed.
-const interruptWaitDelay = 10 * time.Second
+// after SIGINT before it is killed; a variable so tests can shrink it.
+var interruptWaitDelay = 10 * time.Second
 
 // newCmd builds a restic command bound to ctx. On cancellation the process
 // receives SIGINT — restic then removes its repository locks and exits — and
@@ -86,8 +74,21 @@ func newCmd(ctx context.Context, args ...string) *exec.Cmd {
 	return cmd
 }
 
+// lockWait is how long restic waits for a conflicting repository lock before
+// it fails with exit code 11. It covers a short overlap, such as a manual
+// command during a scheduled run; a longer one still fails. The cleanup of a
+// failed dump may run forget and then tag within backup's
+// discardCleanupTimeout (5m), so two full waits must fit in that.
+const lockWait = 2 * time.Minute
+
+// waitForLock makes a restic command that locks the repository wait up to
+// lockWait for the lock.
+func waitForLock(args ...string) []string {
+	return append(args, "--retry-lock", lockWait.String())
+}
+
 // Exit codes restic uses to differentiate failures, introduced in restic 0.17
-// (the Dockerfile pins restic/restic:0.19.1). Older restic versions exit 1 for
+// (the Dockerfile pins restic/restic:0.20.0). Older restic versions exit 1 for
 // everything; those land in the "unknown" branch below and are reported with
 // the probe's stderr instead of being guessed at.
 const (
@@ -131,13 +132,17 @@ var (
 // InitRepo initialises the restic repository if it does not exist yet.
 // It probes with "restic cat config" and branches on restic's exit code:
 // only "repository does not exist" (exit 10) leads to "restic init"; a wrong
-// password (exit 12) fails immediately, and any other failure — transient
-// backend outage, stale lock — is retried with backoff and then reported with
+// password (exit 12) fails immediately, and any other failure, such as a
+// transient backend outage, is retried with backoff and then reported with
 // the probe's own stderr, never masked by a doomed init attempt.
+//
+// The probe passes --no-lock: "cat config" otherwise takes a shared lock, so
+// the exclusive lock of a running or killed prune would fail it, and rdb would
+// not start until that lock was gone.
 func (r *Runner) InitRepo(ctx context.Context) error {
 	backoff := initProbeBackoff
 	for attempt := 1; ; attempt++ {
-		exitCode, stderr, err := r.probe(ctx, "cat", "config")
+		exitCode, stderr, err := r.probe(ctx, "cat", "config", "--no-lock")
 		if err != nil {
 			return err
 		}
@@ -191,30 +196,19 @@ func (r *Runner) probe(ctx context.Context, args ...string) (int, string, error)
 	return 0, "", fmt.Errorf("restic %v: %w", args, err)
 }
 
-// BackupDir runs "restic backup <path>" and tags the snapshot with the given tags.
-func (r *Runner) BackupDir(ctx context.Context, path string, tags []string) error {
-	return r.run(ctx, nil, backupDirArgs(path, r.hostname, tags)...)
-}
-
-func backupDirArgs(path, host string, tags []string) []string {
-	args := []string{"backup", path}
-	if host != "" {
-		args = append(args, "--host", host)
-	}
-	for _, t := range tags {
-		args = append(args, "--tag", t)
-	}
-	return args
-}
-
 // BackupFromStdin streams data from reader into restic using --stdin and
 // returns the ID of the created snapshot, parsed from restic's --json
 // summary message. The ID is returned even when restic itself fails, if a
 // snapshot was committed before the failure, so callers can clean it up. An
 // empty ID with a nil error means the backup succeeded but the summary could
 // not be parsed.
+//
+// If reader fails, restic is stopped before it can take the end of its input
+// for the end of the data and commit a truncated snapshot, and the reader's
+// error is returned. If restic fails first, a Read may still be pending when
+// this returns; closing the source releases it.
 func (r *Runner) BackupFromStdin(ctx context.Context, filename string, reader io.Reader, tags []string) (string, error) {
-	out, err := r.runCapture(ctx, reader, backupStdinArgs(filename, r.hostname, tags)...)
+	out, err := r.runStdin(ctx, reader, waitForLock(backupStdinArgs(filename, r.hostname, tags)...)...)
 	snapshotID := parseBackupSummary(out)
 	if err != nil {
 		return snapshotID, err
@@ -225,6 +219,140 @@ func (r *Runner) BackupFromStdin(ctx context.Context, filename string, reader io
 		log.Debug().Str("snapshot", snapshotID).Msg("created snapshot")
 	}
 	return snapshotID, nil
+}
+
+// interruptNotice is what restic prints to stderr when it handles SIGINT. It
+// then cancels everything it is doing, including a snapshot not yet written.
+const interruptNotice = "received, cleaning up"
+
+// interruptSettle covers the moment between restic's notice and the
+// cancellation that directly follows it.
+const interruptSettle = 100 * time.Millisecond
+
+// readerSettleWait is how long runStdin waits, once a cancelled restic is
+// gone, for the reader to report why it ended.
+const readerSettleWait = time.Second
+
+// runStdin executes restic with reader as its stdin and returns its stdout,
+// also when it fails.
+//
+// Restic commits a snapshot when its stdin ends, whatever the reason, so stdin
+// is closed only at the clean end of reader. Any other end interrupts restic
+// with stdin still open. Restic does not exit while it is blocked reading
+// stdin, though, and killing it would leave its lock behind. Its stdin is
+// therefore closed as soon as it says that it handled the interrupt: from then
+// on it cannot commit. If it never does, it is killed after
+// interruptWaitDelay, and only then is stdin closed. Cancelling ctx takes the
+// same path.
+//
+// This does not use cmd.Stdin, which os/exec closes on a read error, and which
+// makes Wait block on a Read that is still pending when restic has exited.
+func (r *Runner) runStdin(ctx context.Context, reader io.Reader, args ...string) ([]byte, error) {
+	log.Debug().Strs("args", args).Msg("running restic")
+
+	cmdCtx, interrupt := context.WithCancel(ctx)
+	defer interrupt()
+	cmd := newCmd(cmdCtx, args...)
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("restic stdin pipe: %w", err)
+	}
+	cmd.Stderr = &noticeWriter{w: os.Stderr, notice: interruptNotice, seen: func() {
+		time.AfterFunc(interruptSettle, func() { stdin.Close() })
+	}}
+
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("restic %v: %w", args, err)
+	}
+
+	readErr := make(chan error, 1)
+	go func() {
+		src := &errRecorder{r: reader}
+		_, copyErr := io.Copy(stdin, src)
+		readErr <- src.err
+		switch {
+		case copyErr == nil:
+			stdin.Close()
+		case src.err == nil && errors.Is(copyErr, syscall.EPIPE):
+			// Restic has gone or stopped reading; its exit status says why.
+		default:
+			interrupt()
+		}
+	}()
+
+	waitErr := cmd.Wait() // closes stdin once restic has exited
+	var exitErr *exec.ExitError
+	if errors.As(waitErr, &exitErr) {
+		if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() && ws.Signal() == syscall.SIGKILL {
+			log.Warn().Msg("restic was killed; it may have left a lock in the repository")
+		}
+	}
+
+	// A read error is recorded before restic is interrupted for it, so it is
+	// there by now. Only when ctx was cancelled can the reader still be about
+	// to fail for the same reason.
+	var inputErr error
+	select {
+	case inputErr = <-readErr:
+	default:
+		if ctx.Err() != nil {
+			select {
+			case inputErr = <-readErr:
+			case <-time.After(readerSettleWait):
+			}
+		}
+	}
+
+	switch {
+	case inputErr != nil:
+		log.Debug().AnErr("restic", waitErr).Msg("restic stopped because its input failed")
+		return stdout.Bytes(), fmt.Errorf("restic %v: reading its input: %w", args, inputErr)
+	case waitErr != nil && ctx.Err() != nil && !errors.Is(waitErr, ctx.Err()):
+		return stdout.Bytes(), fmt.Errorf("restic %v: %w (%w)", args, ctx.Err(), waitErr)
+	case waitErr != nil:
+		return stdout.Bytes(), fmt.Errorf("restic %v: %w", args, waitErr)
+	}
+	return stdout.Bytes(), nil
+}
+
+// errRecorder remembers the error, other than io.EOF, that ended r.
+type errRecorder struct {
+	r   io.Reader
+	err error
+}
+
+func (e *errRecorder) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err != nil && err != io.EOF {
+		e.err = err
+	}
+	return n, err
+}
+
+// noticeWriter passes output through to w and calls seen once, when notice
+// first appears in it.
+type noticeWriter struct {
+	w      io.Writer
+	notice string
+	seen   func()
+
+	tail []byte // end of the output so far, in case notice is split
+	done bool
+}
+
+func (n *noticeWriter) Write(p []byte) (int, error) {
+	if !n.done {
+		n.tail = append(n.tail, p...)
+		if bytes.Contains(n.tail, []byte(n.notice)) {
+			n.done, n.tail = true, nil
+			n.seen()
+		} else if extra := len(n.tail) - len(n.notice); extra > 0 {
+			n.tail = append([]byte(nil), n.tail[extra:]...)
+		}
+	}
+	return n.w.Write(p)
 }
 
 func backupStdinArgs(filename, host string, tags []string) []string {
@@ -263,16 +391,11 @@ func parseBackupSummary(out []byte) string {
 	return ""
 }
 
-// Snapshots runs "restic snapshots --latest 1" to verify the repository is accessible.
-func (r *Runner) Snapshots(ctx context.Context) error {
-	return r.run(ctx, nil, "snapshots", "--latest", "1")
-}
-
 // Forget removes old snapshots according to the retention policy.
 // Only rdb-managed snapshots (tag "rdb") are considered, so foreign snapshots
 // in a shared repository are never touched.
 func (r *Runner) Forget(ctx context.Context, policy RetentionPolicy) error {
-	return r.run(ctx, nil, forgetArgs(policy)...)
+	return r.run(ctx, nil, waitForLock(forgetArgs(policy)...)...)
 }
 
 func forgetArgs(policy RetentionPolicy) []string {
@@ -283,7 +406,7 @@ func forgetArgs(policy RetentionPolicy) []string {
 	// projects/services/components independent of hostname.
 	args := []string{
 		"forget",
-		"--tag", "rdb",
+		"--tag", snapshot.ManagedTag,
 		"--group-by", "paths,tags",
 		"--keep-daily", strconv.Itoa(policy.Daily),
 		"--keep-weekly", strconv.Itoa(policy.Weekly),
@@ -304,12 +427,12 @@ func forgetArgs(policy RetentionPolicy) []string {
 
 // ForgetSnapshot removes a single snapshot by ID.
 func (r *Runner) ForgetSnapshot(ctx context.Context, snapshotID string) error {
-	return r.run(ctx, nil, "forget", snapshotID)
+	return r.run(ctx, nil, waitForLock("forget", snapshotID)...)
 }
 
 // TagSnapshot adds tags to an existing snapshot.
 func (r *Runner) TagSnapshot(ctx context.Context, snapshotID string, tags []string) error {
-	return r.run(ctx, nil, tagAddArgs(snapshotID, tags)...)
+	return r.run(ctx, nil, waitForLock(tagAddArgs(snapshotID, tags)...)...)
 }
 
 func tagAddArgs(snapshotID string, tags []string) []string {
@@ -320,19 +443,32 @@ func tagAddArgs(snapshotID string, tags []string) []string {
 	return append(args, snapshotID)
 }
 
+// Unlock removes stale repository locks, such as one left by a restic process
+// that was killed; until it is gone forget and prune fail. Restic decides what
+// is stale: a lock older than 30 minutes, or one from this hostname whose
+// process no longer exists. Never pass --remove-all, which would also remove
+// the locks of running processes.
+//
+// To see whether the process exists, restic sends SIGHUP to the PID recorded
+// in the lock. After a container restart that PID may belong to another
+// process, or to a thread of rdb, so rdb must ignore SIGHUP.
+func (r *Runner) Unlock(ctx context.Context) error {
+	return r.run(ctx, nil, "unlock")
+}
+
 // Prune removes unreferenced data from the repository.
 func (r *Runner) Prune(ctx context.Context) error {
-	return r.run(ctx, nil, "prune")
+	return r.run(ctx, nil, waitForLock("prune")...)
 }
 
 // Check verifies repository integrity.
 func (r *Runner) Check(ctx context.Context) error {
-	return r.run(ctx, nil, "check")
+	return r.run(ctx, nil, waitForLock("check")...)
 }
 
 // SnapshotsByID returns snapshot metadata for a specific snapshot ID.
 func (r *Runner) SnapshotsByID(ctx context.Context, id string) ([]Snapshot, error) {
-	out, err := r.runCapture(ctx, nil, "snapshots", id, "--json")
+	out, err := r.runCapture(ctx, nil, waitForLock("snapshots", id, "--json")...)
 	if err != nil {
 		return nil, err
 	}
@@ -346,7 +482,7 @@ func (r *Runner) SnapshotsByID(ctx context.Context, id string) ([]Snapshot, erro
 // SnapshotsAll returns all rdb-managed snapshots, excluding partial-tagged
 // snapshots left behind by failed database dumps.
 func (r *Runner) SnapshotsAll(ctx context.Context) ([]Snapshot, error) {
-	out, err := r.runCapture(ctx, nil, "snapshots", "--tag", "rdb", "--json")
+	out, err := r.runCapture(ctx, nil, waitForLock("snapshots", "--tag", snapshot.ManagedTag, "--json")...)
 	if err != nil {
 		return nil, err
 	}
@@ -361,7 +497,7 @@ func (r *Runner) SnapshotsAll(ctx context.Context) ([]Snapshot, error) {
 func excludePartial(snaps []Snapshot) []Snapshot {
 	kept := make([]Snapshot, 0, len(snaps))
 	for _, s := range snaps {
-		if !s.HasTag(TagPartial) {
+		if !snapshot.Parse(s.Tags).Partial {
 			kept = append(kept, s)
 		}
 	}
@@ -370,19 +506,19 @@ func excludePartial(snaps []Snapshot) []Snapshot {
 
 // Restore runs "restic restore <snapshotID> --target <target> --verify",
 // optionally scoped to the given include paths so only those subtrees are
-// written. A scoped restore also passes --delete, so files under the included
-// paths that are not in the snapshot are removed and each path ends up
-// exactly as backed up rather than merged with newer files.
-func (r *Runner) Restore(ctx context.Context, snapshotID, target string, includes []string) error {
-	return r.run(ctx, nil, restoreArgs(snapshotID, target, includes)...)
+// written. With exact set, a scoped restore also passes --delete, so files
+// under the included paths that are not in the snapshot are removed and each
+// path ends up exactly as backed up rather than merged with newer files.
+func (r *Runner) Restore(ctx context.Context, snapshotID, target string, includes []string, exact bool) error {
+	return r.run(ctx, nil, waitForLock(restoreArgs(snapshotID, target, includes, exact)...)...)
 }
 
-func restoreArgs(snapshotID, target string, includes []string) []string {
+func restoreArgs(snapshotID, target string, includes []string, exact bool) []string {
 	args := []string{"restore", snapshotID, "--target", target, "--verify"}
 	// --delete is limited to the paths matched by --include. Never pass it
 	// unscoped: with --target / it would delete everything not in the
 	// snapshot.
-	if len(includes) > 0 {
+	if exact && len(includes) > 0 {
 		args = append(args, "--delete")
 	}
 	for _, inc := range includes {
@@ -395,7 +531,9 @@ func restoreArgs(snapshotID, target string, includes []string) []string {
 // If restic exits non-zero, the reader returns an error in place of io.EOF.
 // The caller must close the returned reader.
 func (r *Runner) Dump(ctx context.Context, snapshotID, path string) (io.ReadCloser, error) {
-	args := []string{"dump", snapshotID, path}
+	// While restic waits for a lock it says so on stdout, which would become
+	// the first line of the dump; --quiet suppresses that message.
+	args := waitForLock("dump", snapshotID, path, "--quiet")
 	log.Debug().Strs("args", args).Msg("running restic")
 
 	cmd := newCmd(ctx, args...)
@@ -420,8 +558,8 @@ type cmdReader struct {
 	cmd *exec.Cmd
 	io.ReadCloser
 
-	waited  bool
-	waitErr error
+	waitOnce sync.Once
+	waitErr  error
 }
 
 func (r *cmdReader) Read(p []byte) (int, error) {
@@ -434,12 +572,11 @@ func (r *cmdReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// wait waits for the command once and remembers its result.
+// wait waits for the command once and remembers its result. It is safe for
+// concurrent use: when an import ends early, Close can overlap a Read that
+// reaches EOF on the goroutine still copying the dump.
 func (r *cmdReader) wait() error {
-	if !r.waited {
-		r.waited = true
-		r.waitErr = r.cmd.Wait()
-	}
+	r.waitOnce.Do(func() { r.waitErr = r.cmd.Wait() })
 	return r.waitErr
 }
 

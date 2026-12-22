@@ -2,120 +2,97 @@ package restore
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"time"
+	"strings"
 
 	"github.com/rs/zerolog/log"
-	"github.com/scootec/rdb/internal/docker"
+	"github.com/scootec/rdb/internal/quiesce"
 	"github.com/scootec/rdb/internal/restic"
+	"github.com/scootec/rdb/internal/snapshot"
 )
-
-// runningAction is what to do when the owning container of a volume snapshot
-// is running at restore time.
-type runningAction int
-
-const (
-	actionRefuse runningAction = iota
-	actionStopRestart
-	actionProceed
-)
-
-// decideRunningAction maps the --stop/--force flags to an action for a running
-// owning container. --stop wins over --force; with neither, refuse.
-func decideRunningAction(force, stop bool) runningAction {
-	switch {
-	case stop:
-		return actionStopRestart
-	case force:
-		return actionProceed
-	default:
-		return actionRefuse
-	}
-}
 
 // restoreVolume restores a volume snapshot to its original paths.
-// The restore is scoped to the snapshot's backed-up paths, and the owning
-// container (located via the snapshot's project/service tags) must not be
-// running unless --force or --stop is given.
-func (r *Restorer) restoreVolume(ctx context.Context, snap restic.Snapshot, opts Options) error {
+// The restore is scoped to the snapshot's backed-up paths, which no running
+// container may be using unless --force or --stop is given.
+//
+// Files that are not in the snapshot are deleted, unless the snapshot is
+// incomplete: it lacks files that did exist, and deleting the live ones would
+// lose them for good.
+func (r *Restorer) restoreVolume(ctx context.Context, snap restic.Snapshot, id snapshot.Identity, opts Options) error {
 	if len(snap.Paths) == 0 {
 		return fmt.Errorf("snapshot %s has no recorded paths — cannot scope restore", snap.ShortID)
 	}
 
-	restart, err := r.guardOwningContainer(ctx, snap, opts)
+	toStop, err := r.guardUsers(ctx, snap.Paths, opts)
 	if err != nil {
 		return err
 	}
 
-	log.Warn().
-		Strs("paths", snap.Paths).
-		Msg("restoring volume snapshot — files will be overwritten at their original paths")
+	return quiesce.WithStopped(ctx, r.dc, toStop, func(ctx context.Context) error {
+		log.Warn().
+			Strs("paths", snap.Paths).
+			Msg("restoring volume snapshot — files will be overwritten at their original paths")
 
-	restoreErr := r.rc.Restore(ctx, snap.ID, "/", snap.Paths)
+		if id.Incomplete {
+			log.Warn().
+				Str("snapshot", snap.ShortID).
+				Msg("this snapshot is incomplete: some files could not be read when it was made, and are not restored — files that are not in the snapshot are left in place instead of being deleted")
+		}
 
-	// Restart a container stopped via --stop even if the restore failed,
-	// so the stack is not left down.
-	if restart != nil {
-		restart()
-	}
+		if err := r.rc.Restore(ctx, snap.ID, "/", snap.Paths, !id.Incomplete); err != nil {
+			return fmt.Errorf("restic restore: %w", err)
+		}
 
-	if restoreErr != nil {
-		return fmt.Errorf("restic restore: %w", restoreErr)
-	}
-
-	log.Info().Str("snapshot", snap.ShortID).Msg("volume restore complete")
-	return nil
+		log.Info().Str("snapshot", snap.ShortID).Msg("volume restore complete")
+		return nil
+	})
 }
 
-// guardOwningContainer refuses to restore over a running container unless
-// --force or --stop is given. With --stop it stops the container and returns a
-// restart function the caller must invoke after the restore.
-func (r *Restorer) guardOwningContainer(ctx context.Context, snap restic.Snapshot, opts Options) (restart func(), err error) {
-	project := parseTagValue(snap, "project")
-	service := parseTagValue(snap, "service")
-	if service == "" {
-		log.Warn().
-			Str("snapshot", snap.ShortID).
-			Msg("snapshot has no service tag — cannot check whether the owning container is running")
-		return nil, nil
-	}
-
-	ctr, err := r.dc.FindContainer(ctx, project, service)
-	if errors.Is(err, docker.ErrContainerNotFound) {
-		log.Debug().Str("service", service).Msg("owning container is not running — safe to restore")
-		return nil, nil
-	}
+// guardUsers refuses to restore over paths that running containers use unless
+// --force or --stop is given. With --stop it returns those containers, which
+// must be stopped during the restore. --stop wins over --force.
+//
+// Users are found by their mounts and not by the snapshot's tags: the
+// container may have been recreated without its rdb labels, or share the
+// volume with others.
+func (r *Restorer) guardUsers(ctx context.Context, paths []string, opts Options) (toStop []quiesce.Container, err error) {
+	users, err := r.findUsers(ctx, paths)
 	if err != nil {
 		if opts.Force {
-			log.Warn().Err(err).Msg("could not determine owning container state — proceeding due to --force")
+			log.Warn().Err(err).Msg("could not determine which running containers use the volume — proceeding due to --force")
 			return nil, nil
 		}
-		return nil, fmt.Errorf("checking owning container: %w (pass --force to restore anyway)", err)
+		return nil, fmt.Errorf("checking for running containers that use %s: %w (pass --force to restore anyway)", strings.Join(paths, ", "), err)
 	}
 
-	switch decideRunningAction(opts.Force, opts.Stop) {
-	case actionStopRestart:
-		log.Info().Str("container", ctr.Name).Msg("stopping container before volume restore")
-		if err := r.dc.StopContainer(ctx, ctr.ID); err != nil {
-			return nil, fmt.Errorf("stopping container %s: %w", ctr.Name, err)
+	var names, maybeSelf []string
+	for _, ctr := range users {
+		names = append(names, ctr.Name)
+		if ctr.MaybeSelf {
+			maybeSelf = append(maybeSelf, ctr.Name)
 		}
-		return func() {
-			// Restart even if the restore was cancelled, on a context
-			// detached from the run's cancellation.
-			restartCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
-			defer cancel()
-			log.Info().Str("container", ctr.Name).Msg("restarting container after volume restore")
-			if startErr := r.dc.StartContainer(restartCtx, ctr.ID); startErr != nil {
-				log.Error().Err(startErr).Str("container", ctr.Name).Msg("failed to restart container")
-			}
-		}, nil
-	case actionProceed:
-		log.Warn().Str("container", ctr.Name).Msg("owning container is running — restoring anyway due to --force")
+		// Newest first, because a container is normally created after those
+		// it depends on. They are started again in reverse.
+		toStop = append(toStop, quiesce.Container{ID: ctr.ID, Name: ctr.Name})
+	}
+
+	switch {
+	case len(names) == 0:
+		log.Debug().Strs("paths", paths).Msg("no running container uses the volume — safe to restore")
+		return nil, nil
+	case opts.Stop && len(maybeSelf) > 0:
+		// Stopping it could end this process, leaving the others stopped.
+		return nil, fmt.Errorf(
+			"--stop would stop %s, which may be the container rdb itself runs in: they share a network, which makes the two hard to tell apart — nothing was stopped or restored; stop the containers that use the volume yourself (%s, except rdb's own) and restore with --force",
+			strings.Join(maybeSelf, ", "), strings.Join(names, ", "))
+	case opts.Stop:
+		return toStop, nil
+	case opts.Force:
+		log.Warn().Strs("containers", names).Msg("volume is in use by running containers — restoring anyway due to --force")
 		return nil, nil
 	default:
 		return nil, fmt.Errorf(
-			"container %s (project=%q service=%q) is running — stop it first, pass --stop to stop and restart it around the restore, or --force to restore anyway",
-			ctr.Name, project, service)
+			"%s in use by running container(s) %s — stop them first, pass --stop to stop and restart them around the restore, or --force to restore anyway",
+			strings.Join(paths, ", "), strings.Join(names, ", "))
 	}
 }

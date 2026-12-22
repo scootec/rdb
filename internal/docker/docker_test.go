@@ -4,41 +4,7 @@ import (
 	"reflect"
 	"testing"
 	"time"
-
-	"github.com/moby/moby/api/types/container"
 )
-
-func TestLabelBool(t *testing.T) {
-	tests := []struct {
-		name   string
-		labels map[string]string
-		key    string
-		def    bool
-		want   bool
-	}{
-		{"missing key returns default false", map[string]string{}, "rdb.volumes", false, false},
-		{"missing key returns default true", map[string]string{}, "rdb.volumes", true, true},
-		{"true", map[string]string{"rdb.volumes": "true"}, "rdb.volumes", false, true},
-		{"1", map[string]string{"rdb.volumes": "1"}, "rdb.volumes", false, true},
-		{"yes", map[string]string{"rdb.volumes": "yes"}, "rdb.volumes", false, true},
-		{"uppercase TRUE", map[string]string{"rdb.volumes": "TRUE"}, "rdb.volumes", false, true},
-		{"surrounding whitespace is trimmed", map[string]string{"rdb.volumes": "  true "}, "rdb.volumes", false, true},
-		{"false", map[string]string{"rdb.volumes": "false"}, "rdb.volumes", true, false},
-		{"0", map[string]string{"rdb.volumes": "0"}, "rdb.volumes", true, false},
-		// Documents current behaviour: any unrecognised value is false, even
-		// when the default is true — a present key never falls back to def.
-		{"garbage value is false despite default true", map[string]string{"rdb.volumes": "banana"}, "rdb.volumes", true, false},
-		{"empty value is false despite default true", map[string]string{"rdb.volumes": ""}, "rdb.volumes", true, false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := labelBool(tt.labels, tt.key, tt.def); got != tt.want {
-				t.Errorf("labelBool(%v, %q, %v) = %v, want %v", tt.labels, tt.key, tt.def, got, tt.want)
-			}
-		})
-	}
-}
 
 func TestLabelDuration(t *testing.T) {
 	const key = "rdb.pre-backup.timeout"
@@ -158,22 +124,5 @@ func TestHasRDBLabel(t *testing.T) {
 				t.Errorf("hasRDBLabel(%v) = %v, want %v", tt.labels, got, tt.want)
 			}
 		})
-	}
-}
-
-func TestIdleContainers(t *testing.T) {
-	items := []container.Summary{
-		{ID: "r1", Names: []string{"/running"}, State: container.StateRunning, Labels: map[string]string{"rdb.volumes": "true"}},
-		{ID: "e1", Names: []string{"/stopped-db"}, State: container.StateExited, Labels: map[string]string{"rdb.postgres": "true"}},
-		{ID: "x1", Names: []string{"/restarting"}, State: container.StateRestarting, Labels: map[string]string{"rdb.mysql": "true"}},
-		{ID: "u1", Names: []string{"/unlabelled"}, State: container.StateExited, Labels: map[string]string{"foo": "bar"}},
-		{ID: "o1", Names: []string{"/myapp-db-run-1"}, State: container.StateExited,
-			Labels: map[string]string{"rdb.postgres": "true", "com.docker.compose.oneoff": "True"}},
-	}
-
-	got := idleContainers(items)
-	want := []IdleContainer{{Name: "stopped-db", State: "exited"}, {Name: "restarting", State: "restarting"}}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("idleContainers() = %v, want %v", got, want)
 	}
 }

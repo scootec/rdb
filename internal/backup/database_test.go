@@ -3,287 +3,215 @@ package backup
 import (
 	"context"
 	"errors"
-	"io"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/scootec/rdb/internal/docker"
+	"github.com/scootec/rdb/internal/restic"
+	"github.com/scootec/rdb/internal/restic/restictest"
 )
 
-// fakeDumpStream simulates a docker exec whose stdout emits some bytes and
-// whose command then reports the given exit code.
-type fakeDumpStream struct {
-	io.Reader
-	stderr string
-	execID string
-}
-
-func (f *fakeDumpStream) Stderr() string { return f.stderr }
-func (f *fakeDumpStream) ExecID() string { return f.execID }
-
-// fakeRestic records the restic interactions performed by streamDumpToRestic.
-type fakeRestic struct {
-	snapshotID string
-	backupErr  error
-	forgetErr  error
-	tagErr     error
-
-	backupFilename string
-	backupTags     []string
-	bytesStreamed  int64
-	forgotten      []string
-	tagged         []string
-	addedTags      []string
-}
-
-func (f *fakeRestic) BackupFromStdin(_ context.Context, filename string, reader io.Reader, tags []string) (string, error) {
-	f.backupFilename = filename
-	f.backupTags = tags
-	n, _ := io.Copy(io.Discard, reader)
-	f.bytesStreamed = n
-	return f.snapshotID, f.backupErr
-}
-
-func (f *fakeRestic) ForgetSnapshot(_ context.Context, snapshotID string) error {
-	f.forgotten = append(f.forgotten, snapshotID)
-	return f.forgetErr
-}
-
-func (f *fakeRestic) TagSnapshot(_ context.Context, snapshotID string, tags []string) error {
-	f.tagged = append(f.tagged, snapshotID)
-	f.addedTags = append(f.addedTags, tags...)
-	return f.tagErr
-}
-
-func exitWith(code int, err error) func(context.Context, string) (int, error) {
-	return func(context.Context, string) (int, error) { return code, err }
-}
-
-var testCtr = docker.ContainerInfo{Name: "myapp-db-1", Project: "myapp", Service: "db"}
-
-func TestStreamDumpToResticSuccess(t *testing.T) {
-	rc := &fakeRestic{snapshotID: "abc123"}
-	stream := &fakeDumpStream{Reader: strings.NewReader("CREATE TABLE t;"), execID: "exec1"}
-
-	err := streamDumpToRestic(context.Background(), stream, exitWith(0, nil), rc, testCtr, "postgres")
-	if err != nil {
-		t.Fatalf("streamDumpToRestic() error = %v, want nil", err)
+func testContainer(kind string) docker.ContainerInfo {
+	return docker.ContainerInfo{
+		ID: "db", Name: "myapp-db-1", Project: "myapp", Service: "db",
+		BackupConfig: docker.BackupConfig{PostgresEnabled: kind == "postgres", MySQLEnabled: kind == "mysql"},
 	}
+}
+
+func TestDumpSuccess(t *testing.T) {
+	dc, rc := newHost(testContainer("postgres"))
+	checkError(t, run(context.Background(), dc, rc))
+
 	if rc.bytesStreamed == 0 {
 		t.Error("no bytes were streamed to restic")
 	}
-	if rc.backupFilename != "databases/myapp/db/postgres/all_databases.sql" {
-		t.Errorf("backup filename = %q", rc.backupFilename)
+	want := map[string][]string{
+		"databases/myapp/db/postgres/all_databases.sql": {"rdb", "postgres", "project:myapp", "service:db"},
+	}
+	if !reflect.DeepEqual(rc.tags, want) {
+		t.Errorf("backups = %v, want %v", rc.tags, want)
 	}
 	if len(rc.forgotten) != 0 || len(rc.tagged) != 0 {
 		t.Errorf("successful dump must not forget/tag snapshots, got forget=%v tag=%v", rc.forgotten, rc.tagged)
 	}
 }
 
-// TestStreamDumpToResticDumpFails covers issue #1: a dump that emits bytes
-// and then exits non-zero has already committed a restic snapshot; that
-// snapshot must be deleted and the dump reported as failed.
-func TestStreamDumpToResticDumpFails(t *testing.T) {
-	rc := &fakeRestic{snapshotID: "abc123"}
-	stream := &fakeDumpStream{
-		Reader: strings.NewReader("CREATE TABLE t;\n-- truncated"),
-		stderr: "mysqldump: Got error: 1146: Table 'app.orders' doesn't exist",
-		execID: "exec1",
-	}
+func TestDumpThatCannotStart(t *testing.T) {
+	dc, rc := newHost(testContainer("postgres"))
+	dc.execErr = errors.New("exec create: container is paused")
+	checkError(t, run(context.Background(), dc, rc), "myapp-db-1", "container is paused")
+	checkEvents(t, dc)
+}
 
-	err := streamDumpToRestic(context.Background(), stream, exitWith(2, nil), rc, testCtr, "mysql")
-	if err == nil {
-		t.Fatal("streamDumpToRestic() = nil, want error for non-zero dump exit")
+var errDump = errors.New("exec command exited with code 2: mysqldump: Got error: 1146")
+
+// TestDumpFailures covers issue #1: if a failed dump did leave a restic
+// snapshot, that snapshot must be deleted, or tagged partial, and the failure
+// reported.
+func TestDumpFailures(t *testing.T) {
+	locked := errors.New("repo locked")
+	tests := []struct {
+		name       string
+		rc         fakeRestic
+		dumpErr    error
+		want       []string
+		wantForgot bool
+		wantTagged bool
+	}{
+		{
+			name:       "dump fails",
+			rc:         fakeRestic{snapshotID: "abc123"},
+			dumpErr:    errDump,
+			want:       []string{"myapp-db-1/mysql", "exited with code 2", "1146"},
+			wantForgot: true,
+		},
+		{
+			name:       "snapshot cannot be deleted",
+			rc:         fakeRestic{snapshotID: "abc123", forgetErr: locked},
+			dumpErr:    errDump,
+			want:       []string{"exited with code 2"},
+			wantForgot: true,
+			wantTagged: true,
+		},
+		{
+			name:       "snapshot cannot be deleted or tagged",
+			rc:         fakeRestic{snapshotID: "abc123", forgetErr: locked, tagErr: locked},
+			dumpErr:    errDump,
+			want:       []string{"exited with code 2"},
+			wantForgot: true,
+			wantTagged: true,
+		},
+		{
+			// The usual case: restic was stopped before it committed.
+			name:    "dump fails and there is no snapshot",
+			rc:      fakeRestic{},
+			dumpErr: errDump,
+			want:    []string{"exited with code 2"},
+		},
+		{
+			name:       "restic fails after committing",
+			rc:         fakeRestic{snapshotID: "abc123", fail: map[string]error{"mysql": errors.New("exit status 3")}},
+			want:       []string{"restic backup stdin", "exit status 3"},
+			wantForgot: true,
+		},
+		{
+			name:    "dump and restic both fail",
+			rc:      fakeRestic{fail: map[string]error{"mysql": errors.New("exit status 3")}},
+			dumpErr: errDump,
+			want:    []string{"exited with code 2", "1146", "exit status 3"},
+		},
 	}
-	if !strings.Contains(err.Error(), "exited with code 2") {
-		t.Errorf("error %q does not mention the exit code", err)
-	}
-	if !strings.Contains(err.Error(), "1146") {
-		t.Errorf("error %q does not include the dump's stderr", err)
-	}
-	if !reflect.DeepEqual(rc.forgotten, []string{"abc123"}) {
-		t.Errorf("forgotten = %v, want the created snapshot deleted", rc.forgotten)
-	}
-	if len(rc.tagged) != 0 {
-		t.Errorf("tagged = %v, want no tagging when forget succeeds", rc.tagged)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dc, _ := newHost(testContainer("mysql"))
+			dc.dump = dumpOf("-- truncated", tt.dumpErr)
+			rc := &tt.rc
+			rc.record = dc.Record
+
+			err := run(context.Background(), dc, rc)
+			checkError(t, err, tt.want...)
+			if tt.dumpErr != nil && !errors.Is(err, tt.dumpErr) {
+				t.Errorf("error %q does not wrap the dump's error", err)
+			}
+			var wantForgotten, wantTagged, wantTags []string
+			if tt.wantForgot {
+				wantForgotten = []string{"abc123"}
+			}
+			if tt.wantTagged {
+				wantTagged, wantTags = []string{"abc123"}, []string{"partial"}
+			}
+			if !reflect.DeepEqual(rc.forgotten, wantForgotten) {
+				t.Errorf("forgotten = %v, want %v", rc.forgotten, wantForgotten)
+			}
+			if !reflect.DeepEqual(rc.tagged, wantTagged) || !reflect.DeepEqual(rc.addedTags, wantTags) {
+				t.Errorf("tagged = %v with %v, want %v with %v", rc.tagged, rc.addedTags, wantTagged, wantTags)
+			}
+		})
 	}
 }
 
-func TestStreamDumpToResticForgetFallsBackToPartialTag(t *testing.T) {
-	rc := &fakeRestic{snapshotID: "abc123", forgetErr: errors.New("repo locked")}
-	stream := &fakeDumpStream{Reader: strings.NewReader("data"), execID: "exec1"}
-
-	err := streamDumpToRestic(context.Background(), stream, exitWith(1, nil), rc, testCtr, "mariadb")
-	if err == nil {
-		t.Fatal("streamDumpToRestic() = nil, want error")
-	}
-	if !reflect.DeepEqual(rc.forgotten, []string{"abc123"}) {
-		t.Errorf("forgotten = %v, want forget attempted first", rc.forgotten)
-	}
-	if !reflect.DeepEqual(rc.tagged, []string{"abc123"}) {
-		t.Errorf("tagged = %v, want partial tag fallback", rc.tagged)
-	}
-	if !reflect.DeepEqual(rc.addedTags, []string{"partial"}) {
-		t.Errorf("addedTags = %v, want [partial]", rc.addedTags)
-	}
-}
-
-func TestStreamDumpToResticForgetAndTagBothFail(t *testing.T) {
-	rc := &fakeRestic{
-		snapshotID: "abc123",
-		forgetErr:  errors.New("repo locked"),
-		tagErr:     errors.New("still locked"),
-	}
-	stream := &fakeDumpStream{Reader: strings.NewReader("data"), execID: "exec1"}
-
-	err := streamDumpToRestic(context.Background(), stream, exitWith(1, nil), rc, testCtr, "mysql")
-	if err == nil || !strings.Contains(err.Error(), "exited with code 1") {
-		t.Fatalf("streamDumpToRestic() = %v, want dump failure error even when cleanup fails", err)
-	}
-}
-
-func TestStreamDumpToResticUnknownSnapshotID(t *testing.T) {
-	// Backup succeeded but restic's summary could not be parsed: there is
-	// nothing to delete, but the dump failure must still be reported.
-	rc := &fakeRestic{snapshotID: ""}
-	stream := &fakeDumpStream{Reader: strings.NewReader("data"), execID: "exec1"}
-
-	err := streamDumpToRestic(context.Background(), stream, exitWith(1, nil), rc, testCtr, "mysql")
-	if err == nil {
-		t.Fatal("streamDumpToRestic() = nil, want error")
-	}
-	if len(rc.forgotten) != 0 || len(rc.tagged) != 0 {
-		t.Errorf("no snapshot ID known, but forget=%v tag=%v were called", rc.forgotten, rc.tagged)
-	}
-}
-
-func TestStreamDumpToResticBackupErrorDiscardsCommittedSnapshot(t *testing.T) {
-	// If restic reports an error but a snapshot was still committed (e.g.
-	// the docker stream died after restic finished), it is discarded too.
-	rc := &fakeRestic{snapshotID: "abc123", backupErr: errors.New("stdin read failed")}
-	stream := &fakeDumpStream{Reader: strings.NewReader("data"), execID: "exec1"}
-
-	err := streamDumpToRestic(context.Background(), stream, exitWith(0, nil), rc, testCtr, "postgres")
-	if err == nil || !strings.Contains(err.Error(), "restic backup stdin") {
-		t.Fatalf("streamDumpToRestic() = %v, want restic backup error", err)
-	}
-	if !reflect.DeepEqual(rc.forgotten, []string{"abc123"}) {
-		t.Errorf("forgotten = %v, want committed snapshot discarded", rc.forgotten)
-	}
-}
-
-func TestStreamDumpToResticInspectErrorFailsAndDiscards(t *testing.T) {
-	// A dump whose exit code cannot be determined may be truncated, so it
-	// must fail the backup and its snapshot must be discarded.
-	rc := &fakeRestic{snapshotID: "abc123"}
-	stream := &fakeDumpStream{Reader: strings.NewReader("data"), execID: "exec1"}
-
-	err := streamDumpToRestic(context.Background(), stream, exitWith(-1, errors.New("inspect failed")), rc, testCtr, "postgres")
-	if err == nil {
-		t.Fatal("streamDumpToRestic() error = nil, want failure when exit code cannot be inspected")
-	}
-	if !reflect.DeepEqual(rc.forgotten, []string{"abc123"}) {
-		t.Errorf("forgotten = %v, want unverified snapshot discarded", rc.forgotten)
-	}
-}
-
-func TestStreamDumpToResticInspectsExitCodeAfterCancellation(t *testing.T) {
-	// The run's context may expire right after restic finishes; the exit
-	// code must still be checked rather than failing a good dump.
-	rc := &fakeRestic{snapshotID: "abc123"}
-	stream := &fakeDumpStream{Reader: strings.NewReader("data"), execID: "exec1"}
+func TestDumpKeptAfterLateCancellation(t *testing.T) {
+	// The run's context may expire right after restic finishes; a dump that
+	// was read to its clean end is verified and must be kept.
+	dc, rc := newHost(testContainer("postgres"))
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	rc.during = map[string]func(){"postgres": cancel}
 
-	inspect := func(ctx context.Context, _ string) (int, error) {
-		if err := ctx.Err(); err != nil {
-			return -1, err
-		}
-		return 0, nil
-	}
-	if err := streamDumpToRestic(ctx, stream, inspect, rc, testCtr, "postgres"); err != nil {
-		t.Fatalf("streamDumpToRestic() error = %v, want nil for a dump that exited 0", err)
-	}
+	checkError(t, run(ctx, dc, rc))
 	if len(rc.forgotten) != 0 || len(rc.tagged) != 0 {
 		t.Errorf("forget=%v tag=%v, want good snapshot kept", rc.forgotten, rc.tagged)
 	}
 }
 
-func TestBuildDBFilename(t *testing.T) {
-	tests := []struct {
-		name   string
-		ctr    docker.ContainerInfo
-		dbType string
-		want   string
-	}{
-		{
-			name:   "project and service present",
-			ctr:    docker.ContainerInfo{Name: "myapp-db-1", Project: "myapp", Service: "db"},
-			dbType: "postgres",
-			want:   "databases/myapp/db/postgres/all_databases.sql",
-		},
-		{
-			name:   "no project omits the project segment",
-			ctr:    docker.ContainerInfo{Name: "standalone-db", Service: "db"},
-			dbType: "mysql",
-			want:   "databases/db/mysql/all_databases.sql",
-		},
-		{
-			name:   "no service falls back to container name",
-			ctr:    docker.ContainerInfo{Name: "standalone-db", Project: "myapp"},
-			dbType: "mariadb",
-			want:   "databases/myapp/standalone-db/mariadb/all_databases.sql",
-		},
-		{
-			name:   "neither project nor service",
-			ctr:    docker.ContainerInfo{Name: "plain"},
-			dbType: "postgres",
-			want:   "databases/plain/postgres/all_databases.sql",
-		},
-	}
+func TestMain(m *testing.M) { restictest.Main(m) }
 
+// dyingDump fails with errDump once restic is reading it.
+type dyingDump struct{ bin restictest.Binary }
+
+func (d dyingDump) Read([]byte) (int, error) {
+	d.bin.WaitReading()
+	return 0, errDump
+}
+
+// TestDumpWithRealRunner runs restic.Runner with a stand-in for the restic
+// binary, to check that the two agree on what happens to a dump's snapshot.
+func TestDumpWithRealRunner(t *testing.T) {
+	tests := []struct {
+		name       string
+		mode       restictest.Mode
+		dumpErr    bool
+		want       []string // empty for success
+		wantForgot bool
+	}{
+		{"success", restictest.Stops, false, nil, false},
+		{"dump fails and restic is stopped", restictest.Stops, true, []string{"exited with code 2", "1146"}, false},
+		{"dump fails and restic commits all the same", restictest.Commits, true, []string{"exited with code 2", "1146"}, true},
+	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := buildDBFilename(tt.ctr, tt.dbType); got != tt.want {
-				t.Errorf("buildDBFilename() = %q, want %q", got, tt.want)
+			bin := restictest.Install(t, tt.mode)
+			dc, _ := newHost(testContainer("mysql"))
+			if tt.dumpErr {
+				dc.dump = dyingDump{bin}
+			}
+			checkError(t, run(context.Background(), dc, restic.New("")), tt.want...)
+			calls := bin.Calls(t)
+			if got := strings.Contains(calls, "forget "+restictest.SnapshotID); got != tt.wantForgot {
+				t.Errorf("restic calls = %q, want snapshot forgotten: %t", calls, tt.wantForgot)
 			}
 		})
 	}
 }
 
-func TestBuildTags(t *testing.T) {
-	tests := []struct {
-		name      string
-		ctr       docker.ContainerInfo
-		component string
-		want      []string
-	}{
-		{
-			name:      "project and service",
-			ctr:       docker.ContainerInfo{Name: "myapp-db-1", Project: "myapp", Service: "db"},
-			component: "postgres",
-			want:      []string{"rdb", "postgres", "project:myapp", "service:db"},
-		},
-		{
-			name:      "no project omits project tag",
-			ctr:       docker.ContainerInfo{Name: "standalone", Service: "db"},
-			component: "volume",
-			want:      []string{"rdb", "volume", "service:db"},
-		},
-		{
-			name:      "no service falls back to container name",
-			ctr:       docker.ContainerInfo{Name: "standalone"},
-			component: "volume",
-			want:      []string{"rdb", "volume", "service:standalone"},
-		},
+// Restic exiting 0 without having read the dump must not count as a backup.
+func TestDumpNotReadToTheEnd(t *testing.T) {
+	dir := t.TempDir()
+	calls := filepath.Join(dir, "calls")
+	script := "#!/bin/sh\necho \"$1 $2\" >>'" + calls + `'
+[ "$1" = backup ] && echo '{"message_type":"summary","snapshot_id":"abc123"}'
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(dir, "restic"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
 	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := buildTags(tt.ctr, tt.component); !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("buildTags() = %v, want %v", got, tt.want)
-			}
-		})
+	dc, _ := newHost(testContainer("mysql"))
+	dc.dump = endlessDump{}
+	checkError(t, run(context.Background(), dc, restic.New("")), "before the end of the dump")
+	log, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(log), "forget abc123") {
+		t.Errorf("restic calls = %q, want the snapshot forgotten", log)
 	}
 }
+
+// endlessDump never ends, so only the reader stopping can finish the copy.
+type endlessDump struct{}
+
+func (endlessDump) Read(p []byte) (int, error) { return len(p), nil }

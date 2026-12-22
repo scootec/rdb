@@ -37,8 +37,11 @@ type Options struct {
 }
 
 // abortDrain is how long aborted jobs get to unwind after their context is
-// cancelled before Run gives up and returns an error.
-const abortDrain = 30 * time.Second
+// cancelled before Run gives up and returns an error. It must outlast the
+// restart of a container that was being stopped for its volume backup, or rdb
+// would exit and leave that container down: package quiesce waits up to a
+// minute for the stop to complete and then up to a minute for the start.
+const abortDrain = 150 * time.Second
 
 // Run starts the cron scheduler with the given jobs and blocks until SIGTERM
 // or SIGINT is received. All jobs share one mutex: restic maintenance takes
